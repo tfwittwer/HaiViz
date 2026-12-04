@@ -47,6 +47,7 @@ mod export;
 mod gltf_load;
 mod tiles3d;
 mod splats;
+mod obj_mesh;
 mod layers;
 
 mod view_cube {
@@ -532,6 +533,72 @@ fn ray_box_entry(o: glam::DVec3, d: glam::DVec3, lo: glam::DVec3, hi: glam::DVec
     (t0 <= t1).then_some(t0)
 }
 
+/// Point Info on a mesh or splat layer: where, and on what.
+struct LayerPoint {
+    world: [f64; 3],
+    layer: String,
+    /// "mesh" or "splats".
+    what: &'static str,
+}
+
+/// The mesh or splat surface under the cursor, and how far along
+/// [`cursor_ray_f64`] it lies.
+///
+/// The ray is moved up to just in front of the layers before it is narrowed
+/// to f32, for the reason `cursor_ray_f64` gives — whether or not it enters
+/// their box, since splats outside the bulk of a scene are drawn too.
+#[allow(clippy::too_many_arguments)]
+fn pick_layer_point(
+    layers: &layers::Layers,
+    view_proj: &glam::Mat4,
+    mx: f32,
+    my: f32,
+    view: ViewRect,
+    data_offset: [f64; 3],
+    mpp_phys: f32,
+    z_clip: crate::raw_miniquad::ZClip,
+) -> Option<(f64, LayerPoint)> {
+    let (lo, hi) = layers.aabb_viewer(data_offset)?;
+    let (lo, hi) = (lo.as_dvec3(), hi.as_dvec3());
+    let (o, d) = cursor_ray_f64(view_proj, mx, my, view);
+    let t0 = ((lo + hi) * 0.5 - o).dot(d) - (hi - lo).length() * 0.5 - 1.0;
+    let hit = layers.pick((o + d * t0).as_vec3(), d.as_vec3(), mpp_phys, z_clip)?;
+    let t = t0 + hit.t as f64;
+    let v = o + d * t;
+    let world = [v.x + data_offset[0], v.y + data_offset[1], v.z + data_offset[2]];
+    Some((t, LayerPoint { world, layer: hit.layer, what: hit.what }))
+}
+
+/// Whether the cloud point Point Info picked stands against a layer surface
+/// `layer_t` along the cursor ray. The cloud pick is the point nearest the
+/// cursor on screen, however far off; against a mesh or splat it has to be
+/// under the cursor and not behind that surface. `mpp` is metres per
+/// logical pixel.
+fn cloud_pick_stands(cloud: Vec3, layer_t: f64, view_proj: &glam::Mat4, mx: f32, my: f32, view: ViewRect, mpp: f32) -> bool {
+    const PICK_PX: f32 = 6.0;
+    let (sx, sy) = world_to_screen(cloud, view_proj, view);
+    if (sx - mx).hypot(sy - my) > PICK_PX {
+        return false;
+    }
+    let (o, d) = cursor_ray_f64(view_proj, mx, my, view);
+    (cloud.as_dvec3() - o).dot(d) <= layer_t + (PICK_PX * mpp) as f64
+}
+
+/// Point Info for a mesh or splat layer.
+fn layer_point_ui(ui: &mut egui_macroquad::egui::Ui, p: &LayerPoint) {
+    let title = ui.label(format!("Point Info: {} ({})", p.layer, p.what));
+    if p.what == "splats" {
+        title.on_hover_text("Where the splats along the line of sight reach half opacity together");
+    }
+    let [x, y, z] = p.world;
+    copyable_line(
+        ui,
+        format!("  X: {x:.3}  Y: {y:.3}  Z: {z:.3}"),
+        format!("{x:.3}\t{y:.3}\t{z:.3}"),
+        "Copy the coordinates to the clipboard, tab separated",
+    );
+}
+
 /// Screen right and screen up, as unit vectors in viewer space.
 fn view_axes(view_proj: &glam::Mat4) -> (Vec3, Vec3) {
     let inv = view_proj.inverse();
@@ -591,6 +658,96 @@ fn draw_screen_lasso(
     }
 }
 
+/// The cursor ray for searching the clouds, in f32.
+struct CloudRay {
+    origin: [f32; 3],
+    dir: [f32; 3],
+    /// Metres one logical pixel spans.
+    pixel: f32,
+}
+
+/// The cursor ray, started where it enters the loaded clouds (padded by
+/// `pad` metres and `pad_px` pixels) rather than at the near plane 100 km
+/// back. Every point a
+/// search can find is still in front of it, and the distances along and
+/// across the ray become small numbers that f32 — which the grids work in —
+/// resolves to well under a millimetre. From the near plane, the tube test
+/// itself had centimetres of noise in it.
+#[allow(clippy::too_many_arguments)]
+fn cloud_ray(
+    stages: &[Stage],
+    copc_stages: &[CopcStage],
+    tile_mgr: &Option<TileStageManager>,
+    view_proj: &glam::Mat4,
+    mx: f32,
+    my: f32,
+    view: ViewRect,
+    pad: f64,
+    pad_px: f32,
+) -> CloudRay {
+    let (o, d) = cursor_ray_f64(view_proj, mx, my, view);
+    // One screen pixel in metres, under the orthographic camera: the first
+    // row of the matrix scales world metres along screen-right into NDC.
+    let pixel = {
+        let row = glam::Vec3::new(view_proj.x_axis.x, view_proj.y_axis.x, view_proj.z_axis.x);
+        2.0 / (row.length() * view.w.max(1.0)).max(1e-9)
+    };
+    let t0 = loaded_aabb_viewer(stages, copc_stages, tile_mgr, None)
+        .and_then(|(lo, hi)| {
+            let pad = glam::DVec3::splat(pad + (pad_px * pixel) as f64);
+            ray_box_entry(o, d, lo.as_dvec3() - pad, hi.as_dvec3() + pad)
+        })
+        .filter(|t| *t > 0.0)
+        .unwrap_or(0.0);
+    CloudRay { origin: (o + d * t0).as_vec3().to_array(), dir: d.as_vec3().to_array(), pixel }
+}
+
+/// How far out from the cursor, in logical pixels, Point Info and Measure
+/// look for a cloud point.
+const PICK_MAX_PX: f32 = 16.0;
+
+/// Point Info and Measure on loaded LAS/LAZ files: the frontmost point in the
+/// thinnest tube around the cursor ray that holds one, from a pixel out to
+/// [`PICK_MAX_PX`] — as snapping finds its anchor, see `spatial::surface_hit`.
+/// Not the point nearest the cursor on screen: from an oblique view that can
+/// be one behind the surface under the cursor, seen through a gap in it.
+fn pick_stage_point(stages: &[Stage], ray: &CloudRay) -> Option<(usize, usize)> {
+    crate::spatial::surface_hit(ray.pixel, ray.pixel * PICK_MAX_PX, |tube| {
+        let mut best: Option<(f32, usize, usize)> = None;
+        for (si, st) in stages.iter().enumerate().filter(|(_, s)| s.visible) {
+            if let Some(h) = st.snap_nearest_ray(ray.origin, ray.dir, tube)
+                && best.is_none_or(|b| h.t < b.0)
+            {
+                best = Some((h.t, si, h.idx as usize));
+            }
+        }
+        best.map(|(_, si, i)| (si, i))
+    })
+}
+
+/// [`pick_stage_point`] over COPC files: the point, the file it came from,
+/// and its viewer-space position.
+fn pick_copc_point(copc_stages: &[CopcStage], ray: &CloudRay) -> Option<(usize, LasPoint, Vec3)> {
+    crate::spatial::surface_hit(ray.pixel, ray.pixel * PICK_MAX_PX, |tube| {
+        let mut best: Option<(f32, usize, LasPoint, Vec3)> = None;
+        for (ci, cs) in copc_stages.iter().enumerate().filter(|(_, c)| c.visible) {
+            if let Some((h, p)) = cs.snap_nearest_ray(ray.origin, ray.dir, tube)
+                && best.as_ref().is_none_or(|b| h.t < b.0)
+            {
+                best = Some((h.t, ci, p.clone(), Vec3::from(h.pos)));
+            }
+        }
+        best.map(|(_, ci, p, pos)| (ci, p, pos))
+    })
+}
+
+/// [`pick_stage_point`] over a folder of tiles: tile and point index.
+fn pick_tile_point(mgr: &TileStageManager, ray: &CloudRay) -> Option<(usize, usize)> {
+    crate::spatial::surface_hit(ray.pixel, ray.pixel * PICK_MAX_PX, |tube| {
+        mgr.snap_nearest_ray(ray.origin, ray.dir, tube).map(|(ti, h)| (ti, h.idx as usize))
+    })
+}
+
 /// Resolve the vertex under the cursor for the active snap mode.
 ///
 /// The percentile and same-Z modes need an XY to work from, and it comes from
@@ -629,27 +786,9 @@ fn resolve_snap(
     let (ray_o, ray_d) = cursor_ray_f64(view_proj, mx, my, view);
     let r = dig.radius;
 
-    // Start the ray where it enters the loaded data, not at the near plane
-    // 100 km back. Every point a snap can find is still in front of it, and
-    // the distances along and across the ray become small numbers that f32 —
-    // which the grids work in — resolves to well under a millimetre. From the
-    // near plane, the tube test itself had centimetres of noise in it.
     // Clouds only: snapping never lands on a mesh or a splat.
-    let start = loaded_aabb_viewer(stages, copc_stages, tile_mgr, None)
-        .and_then(|(lo, hi)| {
-            let pad = glam::DVec3::splat(r as f64 + 1.0);
-            ray_box_entry(ray_o, ray_d, lo.as_dvec3() - pad, hi.as_dvec3() + pad)
-        })
-        .filter(|t| *t > 0.0)
-        .map_or(ray_o, |t| ray_o + ray_d * t);
-    let (origin, dir) = (start.as_vec3().to_array(), ray_d.as_vec3().to_array());
-
-    // One screen pixel in metres, under the orthographic camera: the first
-    // row of the matrix scales world metres along screen-right into NDC.
-    let pixel = {
-        let row = glam::Vec3::new(view_proj.x_axis.x, view_proj.y_axis.x, view_proj.z_axis.x);
-        2.0 / (row.length() * view.w.max(1.0)).max(1e-9)
-    };
+    let ray = cloud_ray(stages, copc_stages, tile_mgr, view_proj, mx, my, view, r as f64 + 1.0, 0.0);
+    let (origin, dir, pixel) = (ray.origin, ray.dir, ray.pixel);
 
     // Where on the surface the cursor is pointing. Every mode except
     // `Existing` starts from this. The thinnest tube that finds anything, from
@@ -2852,7 +2991,7 @@ async fn main() {
     info!(" *** HaiViz {} ***",env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = env::args().collect();
     let input_path: Option<&str> = if args.len() >= 2 { Some(args[1].as_str()) } else { None };
-    // A tileset or splat file on the command line goes through the same
+    // A tileset, OBJ or splat file on the command line goes through the same
     // queue as a dropped one, in the first frame; the startup modes below
     // are all point-cloud modes.
     let startup_layer: Option<String> = input_path
@@ -3110,6 +3249,9 @@ async fn main() {
     let mut picked_point: Option<(usize, usize)> = None;
     let mut picked_tile_point: Option<(usize, usize)> = None;
     let mut picked_copc_point: Option<(LasPoint, Arc<ExtraFields>)> = None;
+    // Point Info on a mesh or splat, in any mode; it and the cloud picks
+    // above are never both set.
+    let mut picked_layer_point: Option<LayerPoint> = None;
 
     // Tile mode: selected tile for UI
     let mut selected_tile: Option<usize> = None;
@@ -3368,7 +3510,9 @@ async fn main() {
         }
         {
             let InternalGlContext { quad_context: ctx, .. } = unsafe { get_internal_gl() };
-            layers.apply_unload(ctx);
+            if layers.apply_unload(ctx) {
+                picked_layer_point = None;
+            }
         }
         layers_drawn = false;
 
@@ -4458,6 +4602,7 @@ async fn main() {
                     picked_point = None;
                     picked_tile_point = None;
                     picked_copc_point = None;
+                    picked_layer_point = None;
                 }
                 AppMode::SectionPickStart | AppMode::SectionPickEnd | AppMode::SectionAdjustDepth => {
                     app_mode = AppMode::View3D;
@@ -5110,6 +5255,7 @@ async fn main() {
                                     section_start = None;
                                     section_end = None;
                                     picked_point = None;
+                                    picked_layer_point = None;
                                 }
                                 _ => {
                                     app_mode = AppMode::View3D;
@@ -5129,6 +5275,7 @@ async fn main() {
                             } else {
                                 app_mode = AppMode::PointPick;
                                 picked_point = None;
+                                picked_layer_point = None;
                             }
                         }
                         let measure_label = match app_mode {
@@ -5210,9 +5357,10 @@ async fn main() {
                             ui.label("Loaded files:");
                             if ui.button("Open file…").clicked()
                                 && let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("All supported", &["laz", "las", "json", "ply"])
+                                    .add_filter("All supported", &["laz", "las", "json", "obj", "ply"])
                                     .add_filter("LAS / LAZ", &["laz", "las"])
                                     .add_filter("3D Tiles tileset", &["json"])
+                                    .add_filter("OBJ mesh", &["obj"])
                                     .add_filter("Gaussian splats", &["ply"])
                                     .pick_files()
                             {
@@ -5268,6 +5416,10 @@ async fn main() {
                         {
                             ui.separator();
                             point_info_ui(ui, "Point Info:", p, &class_defs, Some(&s.cloud.extra_fields));
+                        }
+                        if let Some(lp) = &picked_layer_point {
+                            ui.separator();
+                            layer_point_ui(ui, lp);
                         }
                 });
                 class_colors_changed = classes_section(ui, &mut class_defs, &mut class_vis, max_class, &mut class_file, &mut classes_save_status);
@@ -5368,23 +5520,10 @@ async fn main() {
                 orbit_pivot = center;
             }
 
-            // Helper closure: find nearest point across all stages, returning
-            // (stage_idx, point_idx) plus the viewer-space position.
+            // Point Info and Measure: the frontmost point under the cursor.
             let pick_across = |view_proj: &glam::Mat4, mx: f32, my: f32| -> Option<(usize, usize)> {
-                let mut best: Option<(usize, usize, f32)> = None;
-                for (si, s) in stages.iter().enumerate() {
-                    if !s.visible { continue; }
-                    if let Some(idx) = s.find_nearest_point(view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h) {
-                        let pos = s.positions[idx];
-                        let p = *view_proj * glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
-                        let (ndc_x, ndc_y) = view_rect.ndc(mx, my);
-                        let d = (p.x / p.w - ndc_x).powi(2) + (p.y / p.w - ndc_y).powi(2);
-                        if best.map_or(true, |(_, _, bd)| d < bd) {
-                            best = Some((si, idx, d));
-                        }
-                    }
-                }
-                best.map(|(si, idx, _)| (si, idx))
+                let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                pick_stage_point(&stages, &ray)
             };
 
             // Handle clicks
@@ -5392,6 +5531,18 @@ async fn main() {
                 match app_mode {
                     AppMode::PointPick => {
                         picked_point = pick_across(&view_proj, mx, my);
+                        picked_layer_point = None;
+                        let mpp_phys = ortho_scale * 2.0 / (view_rect.gl().3.max(1) as f32);
+                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, z_clip) {
+                            let mpp = ortho_scale * 2.0 / view_rect.h.max(1.0);
+                            let stands = picked_point.is_some_and(|(si, idx)| {
+                                cloud_pick_stands(Vec3::from(stages[si].positions[idx]), t, &view_proj, mx, my, view_rect, mpp)
+                            });
+                            if !stands {
+                                picked_point = None;
+                                picked_layer_point = Some(lp);
+                            }
+                        }
                     }
                     AppMode::SectionPickStart => {
                         if let Some(world) = cursor_world {
@@ -5609,6 +5760,7 @@ async fn main() {
                                     section_start = None;
                                     section_end = None;
                                     picked_point = None;
+                                    picked_layer_point = None;
                                 }
                                 _ => {
                                     app_mode = AppMode::View3D;
@@ -5623,7 +5775,7 @@ async fn main() {
                         } else { "Point Info" };
                         if ui.button(pick_label).clicked() {
                             if app_mode == AppMode::PointPick { app_mode = AppMode::View3D; }
-                            else { app_mode = AppMode::PointPick; picked_copc_point = None; }
+                            else { app_mode = AppMode::PointPick; picked_copc_point = None; picked_layer_point = None; }
                         }
                         let measure_label = match app_mode {
                             AppMode::MeasureFirst => "Click point A... (Esc to cancel)",
@@ -5712,9 +5864,10 @@ async fn main() {
                             ui.label("Loaded COPC files:");
                             if ui.button("Open file…").clicked()
                                 && let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("All supported", &["laz", "las", "json", "ply"])
+                                    .add_filter("All supported", &["laz", "las", "json", "obj", "ply"])
                                     .add_filter("LAS / LAZ", &["laz", "las"])
                                     .add_filter("3D Tiles tileset", &["json"])
+                                    .add_filter("OBJ mesh", &["obj"])
                                     .add_filter("Gaussian splats", &["ply"])
                                     .pick_files()
                             {
@@ -5758,6 +5911,10 @@ async fn main() {
                         if let Some((ref p, ref x)) = picked_copc_point {
                             ui.separator();
                             point_info_ui(ui, "Point Info:", p, &class_defs, Some(x));
+                        }
+                        if let Some(lp) = &picked_layer_point {
+                            ui.separator();
+                            layer_point_ui(ui, lp);
                         }
                 });
                 class_colors_changed = classes_section(ui, &mut class_defs, &mut class_vis, max_class, &mut class_file, &mut classes_save_status);
@@ -5867,11 +6024,21 @@ async fn main() {
             if !egui_wants_pointer && is_mouse_button_pressed(MouseButton::Left) {
                 match app_mode {
                     AppMode::PointPick => {
-                        let mut best_dist = f32::MAX;
-                        for cs in copc_stages.iter().filter(|cs| cs.visible) {
-                            if let Some((p, _vpos, dist)) = cs.find_nearest_point(&view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h) 
-                                && dist < best_dist { best_dist = dist; picked_copc_point = Some((p.clone(), cs.extra_fields.clone())); 
+                        let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, &view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                        let hit = pick_copc_point(&copc_stages, &ray);
+                        let best_pos = hit.as_ref().map(|h| h.2);
+                        picked_copc_point = hit.map(|(ci, p, _)| (p, copc_stages[ci].extra_fields.clone()));
+                        let mpp_phys = ortho_scale * 2.0 / (view_rect.gl().3.max(1) as f32);
+                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, z_clip) {
+                            let mpp = ortho_scale * 2.0 / view_rect.h.max(1.0);
+                            if best_pos.is_some_and(|p| cloud_pick_stands(p, t, &view_proj, mx, my, view_rect, mpp)) {
+                                picked_layer_point = None;
+                            } else {
+                                picked_copc_point = None;
+                                picked_layer_point = Some(lp);
                             }
+                        } else {
+                            picked_layer_point = None;
                         }
                     }
                     AppMode::SectionPickStart => {
@@ -5927,19 +6094,17 @@ async fn main() {
                         }
                     }
                     AppMode::MeasureFirst => {
-                        let mut best_dist = f32::MAX;
-                        for cs in copc_stages.iter().filter(|cs| cs.visible) {
-                            if let Some((_p, vpos, dist)) = cs.find_nearest_point(&view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h) 
-                                && dist < best_dist { best_dist = dist; measure_a = Some(vpos); measure_b = None; app_mode = AppMode::MeasureSecond; 
-                            }
+                        let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, &view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                        if let Some((_, _, vpos)) = pick_copc_point(&copc_stages, &ray) {
+                            measure_a = Some(vpos);
+                            measure_b = None;
+                            app_mode = AppMode::MeasureSecond;
                         }
                     }
                     AppMode::MeasureSecond => {
-                        let mut best_dist = f32::MAX;
-                        for cs in copc_stages.iter().filter(|cs| cs.visible) {
-                            if let Some((_p, vpos, dist)) = cs.find_nearest_point(&view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h) 
-                                && dist < best_dist { best_dist = dist; measure_b = Some(vpos); 
-                            }
+                        let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, &view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                        if let Some((_, _, vpos)) = pick_copc_point(&copc_stages, &ray) {
+                            measure_b = Some(vpos);
                         }
                     }
                     AppMode::View3D => {
@@ -6152,6 +6317,7 @@ async fn main() {
                                     section_start = None;
                                     section_end = None;
                                     picked_tile_point = None;
+                                    picked_layer_point = None;
                                 }
                                 _ => {
                                     app_mode = AppMode::View3D;
@@ -6172,6 +6338,7 @@ async fn main() {
                             } else {
                                 app_mode = AppMode::PointPick;
                                 picked_tile_point = None;
+                                picked_layer_point = None;
                             }
                         }
                         let measure_label = match app_mode {
@@ -6296,6 +6463,10 @@ async fn main() {
                                 point_info_ui(ui, &format!("Point Info ({})", mgr.tiles[tile_idx].filename), p, &class_defs, Some(&lt.cloud.extra_fields));
                             
                         }
+                        if let Some(lp) = &picked_layer_point {
+                            ui.separator();
+                            layer_point_ui(ui, lp);
+                        }
                 });
                 class_colors_changed = classes_section(ui, &mut class_defs, &mut class_vis, max_class, &mut class_file, &mut classes_save_status);
                 // Classification: the lasso tools and the export that consumes
@@ -6412,7 +6583,19 @@ async fn main() {
             if !egui_wants_pointer && is_mouse_button_pressed(MouseButton::Left) {
                 match app_mode {
                     AppMode::PointPick => {
-                        picked_tile_point = mgr.find_nearest_point(&view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h);
+                        let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, &view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                        picked_tile_point = pick_tile_point(mgr, &ray);
+                        picked_layer_point = None;
+                        let mpp_phys = ortho_scale * 2.0 / (view_rect.gl().3.max(1) as f32);
+                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, z_clip) {
+                            let mpp = ortho_scale * 2.0 / view_rect.h.max(1.0);
+                            let stands = picked_tile_point.and_then(|(ti, i)| mgr.loaded[ti].as_ref().map(|lt| Vec3::from(lt.positions[i])))
+                                .is_some_and(|p| cloud_pick_stands(p, t, &view_proj, mx, my, view_rect, mpp));
+                            if !stands {
+                                picked_tile_point = None;
+                                picked_layer_point = Some(lp);
+                            }
+                        }
                     }
                     AppMode::SectionPickStart => {
                         if let Some(world) = cursor_world {
@@ -6441,14 +6624,16 @@ async fn main() {
                         }
                     }
                     AppMode::MeasureFirst => {
-                        if let Some((tile_idx, pt_idx)) = mgr.find_nearest_point(&view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h) {
+                        let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, &view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                        if let Some((tile_idx, pt_idx)) = pick_tile_point(mgr, &ray) {
                             measure_a = Some(glam::Vec3::from(mgr.loaded[tile_idx].as_ref().unwrap().positions[pt_idx]));
                             measure_b = None;
                             app_mode = AppMode::MeasureSecond;
                         }
                     }
                     AppMode::MeasureSecond => {
-                        if let Some((tile_idx, pt_idx)) = mgr.find_nearest_point(&view_proj, mx - view_rect.x, my - view_rect.y, view_rect.w, view_rect.h) {
+                        let ray = cloud_ray(&stages, &copc_stages, &tile_mgr, &view_proj, mx, my, view_rect, 1.0, PICK_MAX_PX);
+                        if let Some((tile_idx, pt_idx)) = pick_tile_point(mgr, &ray) {
                             measure_b = Some(glam::Vec3::from(mgr.loaded[tile_idx].as_ref().unwrap().positions[pt_idx]));
                         }
                     }
@@ -6540,9 +6725,10 @@ async fn main() {
                         ui.label("No point cloud loaded.");
                         if ui.button("Open file…").clicked()
                             && let Some(paths) = rfd::FileDialog::new()
-                                .add_filter("All supported", &["laz", "las", "json", "ply"])
+                                .add_filter("All supported", &["laz", "las", "json", "obj", "ply"])
                                 .add_filter("LAS / LAZ", &["laz", "las"])
                                 .add_filter("3D Tiles tileset", &["json"])
+                                .add_filter("OBJ mesh", &["obj"])
                                 .add_filter("Gaussian splats", &["ply"])
                                 .pick_files()
                         {

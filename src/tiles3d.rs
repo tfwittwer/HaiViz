@@ -37,13 +37,13 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
-use glam::{DMat3, DMat4, DVec3};
+use glam::{DMat3, DMat4, DVec3, Vec3};
 use miniquad::*;
 use serde_json::Value;
 
 use crate::gltf_load::{self, CpuMesh};
 use crate::raw_miniquad::{ZClip, aabb_outside_frustum, extract_frustum_planes};
-use crate::splats::{SplatAtlas, SplatTexels};
+use crate::splats::{self, SplatAtlas, SplatTexels};
 
 /// What a tile holds. Each kind has its own detail threshold, since a
 /// geometric error means a different thing for each.
@@ -123,13 +123,27 @@ struct Node {
     kind: Kind,
 }
 
-struct GpuPrim {
+pub(crate) struct GpuPrim {
     bindings: Bindings,
     num_indices: i32,
     base_color: [f32; 4],
     unlit: bool,
     has_normals: bool,
     alpha_cutoff: f32,
+    /// A texture is bound, rather than the 1×1 white stand-in.
+    textured: bool,
+}
+
+/// Where a mesh's colour comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColourSource {
+    /// Texture times vertex colour, as glTF defines it.
+    Both,
+    /// The texture alone where there is one, vertex colours elsewhere: an
+    /// OBJ's vertex colours are a colouring of their own, not a tint.
+    Texture,
+    /// Vertex colours alone.
+    Vertex,
 }
 
 /// Points draw through the tileset's shared index buffer (0, 1, 2, …), so
@@ -140,39 +154,122 @@ struct GpuPoints {
     count: i32,
 }
 
-struct GpuTile {
-    prims: Vec<GpuPrim>,
+pub(crate) struct GpuTile {
+    pub(crate) prims: Vec<GpuPrim>,
     points: Vec<GpuPoints>,
     textures: Vec<TextureId>,
     /// The tile's splats and their first slot in the tileset's atlas.
     splats: Option<(Arc<SplatTexels>, usize)>,
-    bytes: usize,
-    triangles: usize,
+    /// The triangles again, for Point Info.
+    pub(crate) pick: Vec<PickMesh>,
+    pub(crate) bytes: usize,
+    pub(crate) triangles: usize,
     point_count: usize,
 }
 
+/// A primitive's triangles kept on the CPU in viewer space, for Point Info
+/// to find the surface under the cursor. Moved here from the upload rather
+/// than copied: they cost the RAM the GPU buffers would have freed.
+pub(crate) struct PickMesh {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+/// Whether a ray `o + t d`, t ≥ 0, passes through a box.
+pub(crate) fn ray_hits_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let (mut t0, mut t1) = (0.0f32, f32::INFINITY);
+    for i in 0..3 {
+        if d[i] == 0.0 {
+            if o[i] < lo[i] || o[i] > hi[i] {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = ((lo[i] - o[i]) / d[i], (hi[i] - o[i]) / d[i]);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    t0 <= t1
+}
+
+impl PickMesh {
+    pub(crate) fn new(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> PickMesh {
+        let (lo, hi) = positions
+            .iter()
+            .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(a, b), p| (a.min(Vec3::from(*p)), b.max(Vec3::from(*p))));
+        PickMesh { positions, indices, lo, hi }
+    }
+
+    /// How far along the ray `o + t d` it first meets a triangle, either
+    /// side, at a height inside the band — the mesh is cut there, so the
+    /// ray goes on through. Möller–Trumbore, over every triangle: a click
+    /// can afford it, and big meshes are split across threads.
+    pub(crate) fn ray(&self, o: Vec3, d: Vec3, z_clip: ZClip) -> Option<f32> {
+        if self.indices.is_empty() || !ray_hits_box(o, d, self.lo, self.hi) {
+            return None;
+        }
+        let p = &self.positions;
+        let hit = |c: &[u32]| -> Option<f32> {
+            let [a, b, c] = [c[0], c[1], c[2]].map(|i| p.get(i as usize).map(|v| Vec3::from(*v)));
+            let (a, b, c) = (a?, b?, c?);
+            let (e1, e2) = (b - a, c - a);
+            let q = d.cross(e2);
+            let det = e1.dot(q);
+            if det == 0.0 || !det.is_finite() {
+                return None;
+            }
+            let inv = 1.0 / det;
+            let s = o - a;
+            let u = s.dot(q) * inv;
+            if !(0.0..=1.0).contains(&u) {
+                return None;
+            }
+            let r = s.cross(e1);
+            let v = d.dot(r) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                return None;
+            }
+            let t = e2.dot(r) * inv;
+            (t > 0.0 && z_clip.contains(o.z + t * d.z)).then_some(t)
+        };
+        let nearest = |tris: &[u32]| tris.chunks_exact(3).filter_map(hit).min_by(f32::total_cmp);
+        if self.indices.len() < 3 * 65536 {
+            nearest(&self.indices)
+        } else {
+            use rayon::prelude::*;
+            self.indices.par_chunks(3 * 16384).filter_map(nearest).min_by(f32::total_cmp)
+        }
+    }
+}
+
 impl GpuTile {
-    fn upload(ctx: &mut dyn RenderingBackend, mesh: CpuMesh, white: TextureId) -> GpuTile {
+    pub(crate) fn upload(ctx: &mut dyn RenderingBackend, mesh: CpuMesh, white: TextureId) -> GpuTile {
         let mut bytes = 0;
         let textures: Vec<TextureId> = mesh
             .images
             .iter()
             .map(|img| {
-                let t = ctx.new_texture_from_data_and_format(
-                    &img.rgba,
-                    TextureParams {
-                        format: TextureFormat::RGBA8,
-                        wrap: if img.repeat { TextureWrap::Repeat } else { TextureWrap::Clamp },
-                        min_filter: FilterMode::Linear,
-                        mag_filter: FilterMode::Linear,
-                        mipmap_filter: MipmapFilterMode::Linear,
-                        width: img.width,
-                        height: img.height,
-                        allocate_mipmaps: true,
-                        ..Default::default()
-                    },
-                );
-                ctx.texture_generate_mipmaps(t);
+                let params = TextureParams {
+                    format: TextureFormat::RGBA8,
+                    wrap: if img.repeat { TextureWrap::Repeat } else { TextureWrap::Clamp },
+                    min_filter: FilterMode::Linear,
+                    mag_filter: FilterMode::Linear,
+                    mipmap_filter: MipmapFilterMode::Linear,
+                    width: img.width,
+                    height: img.height,
+                    allocate_mipmaps: true,
+                    ..Default::default()
+                };
+                // With a mip chain from the CPU, level 0 is uploaded with it.
+                let source = if img.mips.is_empty() { TextureSource::Bytes(&img.rgba) } else { TextureSource::Empty };
+                let t = ctx.new_texture(TextureAccess::Static, source, params);
+                if img.mips.is_empty() {
+                    ctx.texture_generate_mipmaps(t);
+                } else {
+                    upload_mips(ctx, t, img);
+                }
                 // A full mip chain adds a third.
                 bytes += img.rgba.len() * 4 / 3;
                 t
@@ -192,6 +289,7 @@ impl GpuTile {
                 }
             })
             .collect();
+        let mut pick = Vec::with_capacity(mesh.primitives.len());
         let prims = mesh
             .primitives
             .into_iter()
@@ -205,23 +303,27 @@ impl GpuTile {
                 let col = vb(ctx, BufferSource::slice(&p.colors));
                 let uv = vb(ctx, BufferSource::slice(&p.uvs));
                 let idx = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&p.indices));
-                let tex = p.texture.and_then(|t| textures.get(t).copied()).unwrap_or(white);
+                let bound = p.texture.and_then(|t| textures.get(t).copied());
+                let tex = bound.unwrap_or(white);
+                let num_indices = p.indices.len() as i32;
+                pick.push(PickMesh::new(p.positions, p.indices));
                 GpuPrim {
                     bindings: Bindings { vertex_buffers: vec![pos, nrm, col, uv], index_buffer: idx, images: vec![tex] },
-                    num_indices: p.indices.len() as i32,
+                    num_indices,
                     base_color: p.base_color,
                     unlit: p.unlit,
                     has_normals: p.has_normals,
                     alpha_cutoff: p.alpha_cutoff.unwrap_or(-1.0),
+                    textured: bound.is_some(),
                 }
             })
             .collect();
-        GpuTile { prims, points, textures, splats: None, bytes, triangles, point_count }
+        GpuTile { prims, points, textures, splats: None, pick, bytes, triangles, point_count }
     }
 
     /// Free the buffers and textures. The atlas slots are the caller's to
     /// give back.
-    fn free(self, ctx: &mut dyn RenderingBackend) {
+    pub(crate) fn free(self, ctx: &mut dyn RenderingBackend) {
         for p in self.prims {
             for vb in p.bindings.vertex_buffers {
                 ctx.delete_buffer(vb);
@@ -236,6 +338,31 @@ impl GpuTile {
             ctx.delete_texture(t);
         }
     }
+}
+
+/// A texture with its whole mip chain from the CPU. The chain is defined
+/// empty first and then filled: defining a level at a time with its data
+/// had the driver move the texture each time, at 100–200 ms per 4096² page.
+/// Every level is unsized `GL_RGBA`, as miniquad makes level 0: a level of
+/// another format would leave the texture incomplete, and black.
+fn upload_mips(ctx: &mut dyn RenderingBackend, t: TextureId, img: &gltf_load::CpuImage) {
+    crate::splats::with_raw_texture(ctx, t, |_| unsafe {
+        use miniquad::gl::*;
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        let mut dims = vec![(img.width, img.height)];
+        for _ in &img.mips {
+            let (w, h) = *dims.last().unwrap();
+            dims.push(((w / 2).max(1), (h / 2).max(1)));
+        }
+        for (i, &(w, h)) in dims.iter().enumerate().skip(1) {
+            glTexImage2D(GL_TEXTURE_2D, i as GLint, GL_RGBA as GLint, w as GLint, h as GLint, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+        }
+        let levels = std::iter::once(&img.rgba).chain(img.mips.iter());
+        for (i, (m, &(w, h))) in levels.zip(&dims).enumerate() {
+            debug_assert_eq!(m.len(), (w * h * 4) as usize);
+            glTexSubImage2D(GL_TEXTURE_2D, i as GLint, 0, 0, w as GLint, h as GLint, GL_RGBA, GL_UNSIGNED_BYTE, m.as_ptr() as *const _);
+        }
+    });
 }
 
 struct LoadReq {
@@ -1001,24 +1128,7 @@ impl Tileset {
         ctx.apply_pipeline(&self.pipeline);
         for &i in &self.render {
             let State::Loaded(tile) = &self.nodes[i].state else { continue };
-            for p in &tile.prims {
-                let lit = match lighting {
-                    Lighting::Material => !p.unlit && p.has_normals,
-                    Lighting::On => p.has_normals,
-                    Lighting::Off => false,
-                };
-                ctx.apply_bindings(&p.bindings);
-                ctx.apply_uniforms(UniformsSource::table(&mesh_shader::Uniforms {
-                    mvp: *view_proj,
-                    base_color: p.base_color,
-                    light_dir: light_dir.to_array(),
-                    lit: if lit { 1.0 } else { 0.0 },
-                    alpha_cutoff: p.alpha_cutoff,
-                    z_clip_min: z_clip.min,
-                    z_clip_max: z_clip.max,
-                }));
-                ctx.draw(0, p.num_indices, 1);
-            }
+            draw_prims(ctx, &tile.prims, view_proj, light_dir, lighting, z_clip, ColourSource::Both);
         }
     }
 
@@ -1060,6 +1170,41 @@ impl Tileset {
         {
             atlas.draw(ctx, view_proj, viewport, z_clip);
         }
+    }
+
+    /// Point Info: how far along the viewer-space ray `o + t d` it meets
+    /// the nearest mesh surface or splat of the tiles drawn this frame, and
+    /// which. Splats are met where the ones along the ray reach half opacity
+    /// together ([`splats::median_depth`]); `mpp` is metres per physical
+    /// pixel, for their screen-space blur. Point content is not searched.
+    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip) -> Option<(f32, &'static str)> {
+        if !self.visible {
+            return None;
+        }
+        let mut best: Option<(f32, &'static str)> = None;
+        let mut cands = Vec::new();
+        for &i in &self.render {
+            let n = &self.nodes[i];
+            let State::Loaded(tile) = &n.state else { continue };
+            if !tile.pick.is_empty() && ray_hits_box(o, d, Vec3::from(n.lo), Vec3::from(n.hi)) {
+                for m in &tile.pick {
+                    if let Some(t) = m.ray(o, d, z_clip)
+                        && best.is_none_or(|b| t < b.0)
+                    {
+                        best = Some((t, "mesh"));
+                    }
+                }
+            }
+            if let Some((sp, _)) = &tile.splats {
+                splats::ray_candidates(sp, o, d, mpp, z_clip, None, &mut cands);
+            }
+        }
+        if let Some(t) = splats::median_depth(&mut cands)
+            && best.is_none_or(|b| t < b.0)
+        {
+            best = Some((t, "splats"));
+        }
+        best
     }
 
     pub fn unload(mut self, ctx: &mut dyn RenderingBackend) {
@@ -1151,7 +1296,45 @@ fn info_tiles(path: &Path, nodes: &[Node], ecef: bool, esri: Option<&str>) {
     );
 }
 
-fn mesh_pipeline(ctx: &mut dyn RenderingBackend) -> Pipeline {
+/// Draw mesh primitives with [`mesh_pipeline`], which the caller has applied.
+pub(crate) fn draw_prims(
+    ctx: &mut dyn RenderingBackend,
+    prims: &[GpuPrim],
+    view_proj: &glam::Mat4,
+    light_dir: glam::Vec3,
+    lighting: Lighting,
+    z_clip: ZClip,
+    source: ColourSource,
+) {
+    for p in prims {
+        let lit = match lighting {
+            Lighting::Material => !p.unlit && p.has_normals,
+            Lighting::On => p.has_normals,
+            Lighting::Off => false,
+        };
+        let (tex_mix, vc_mix) = match source {
+            ColourSource::Both => (1.0, 1.0),
+            ColourSource::Texture if p.textured => (1.0, 0.0),
+            ColourSource::Texture => (1.0, 1.0),
+            ColourSource::Vertex => (0.0, 1.0),
+        };
+        ctx.apply_bindings(&p.bindings);
+        ctx.apply_uniforms(UniformsSource::table(&mesh_shader::Uniforms {
+            mvp: *view_proj,
+            base_color: p.base_color,
+            light_dir: light_dir.to_array(),
+            lit: if lit { 1.0 } else { 0.0 },
+            alpha_cutoff: p.alpha_cutoff,
+            z_clip_min: z_clip.min,
+            z_clip_max: z_clip.max,
+            tex_mix,
+            vc_mix,
+        }));
+        ctx.draw(0, p.num_indices, 1);
+    }
+}
+
+pub(crate) fn mesh_pipeline(ctx: &mut dyn RenderingBackend) -> Pipeline {
     let shader = ctx
         .new_shader(ShaderSource::Glsl { vertex: mesh_shader::VERTEX, fragment: mesh_shader::FRAGMENT }, mesh_shader::meta())
         .expect("mesh shader");
@@ -1285,6 +1468,7 @@ mod mesh_shader {
         uniform vec4 base_color;
         uniform vec3 light_dir;
         uniform float lit;
+        uniform float vc_mix;
 
         varying lowp vec4 v_color;
         varying highp vec2 v_uv;
@@ -1294,7 +1478,7 @@ mod mesh_shader {
         void main() {
             gl_Position = mvp * vec4(pos, 1.0);
             // Byte attributes arrive unnormalised.
-            v_color = color / 255.0 * base_color;
+            v_color = mix(vec4(1.0), color / 255.0, vc_mix) * base_color;
             v_uv = uv;
             v_z = pos.z;
             // Two-sided: the side facing away from the light is as lit as the
@@ -1309,6 +1493,7 @@ mod mesh_shader {
         uniform float alpha_cutoff;
         uniform float z_clip_min;
         uniform float z_clip_max;
+        uniform float tex_mix;
 
         varying lowp vec4 v_color;
         varying highp vec2 v_uv;
@@ -1319,7 +1504,7 @@ mod mesh_shader {
             // The height band cuts meshes as it culls points, so a storey can
             // be looked into the same way in both.
             if (v_z < z_clip_min || v_z > z_clip_max) discard;
-            vec4 c = texture2D(tex, v_uv) * v_color;
+            vec4 c = mix(vec4(1.0), texture2D(tex, v_uv), tex_mix) * v_color;
             if (c.a < alpha_cutoff) discard;
             gl_FragColor = vec4(c.rgb * v_shade, 1.0);
         }"#;
@@ -1336,6 +1521,8 @@ mod mesh_shader {
                     UniformDesc::new("alpha_cutoff", UniformType::Float1),
                     UniformDesc::new("z_clip_min", UniformType::Float1),
                     UniformDesc::new("z_clip_max", UniformType::Float1),
+                    UniformDesc::new("tex_mix", UniformType::Float1),
+                    UniformDesc::new("vc_mix", UniformType::Float1),
                 ],
             },
         }
@@ -1350,6 +1537,10 @@ mod mesh_shader {
         pub alpha_cutoff: f32,
         pub z_clip_min: f32,
         pub z_clip_max: f32,
+        /// 0 draws the texture as white, 1 as itself.
+        pub tex_mix: f32,
+        /// The same for the vertex colours.
+        pub vc_mix: f32,
     }
 }
 
@@ -1481,5 +1672,51 @@ mod tests {
         .unwrap();
         let e = Tileset::open(&p).err().unwrap();
         assert!(e.contains("implicit"), "{e}");
+    }
+
+    /// Two 2 × 2 squares, at z = 1 and z = 5.
+    fn two_floors() -> PickMesh {
+        let mut pos = Vec::new();
+        for z in [1.0, 5.0] {
+            pos.extend_from_slice(&[[0.0, 0.0, z], [2.0, 0.0, z], [2.0, 2.0, z], [0.0, 2.0, z]]);
+        }
+        PickMesh::new(pos, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7])
+    }
+
+    #[test]
+    fn mesh_pick_finds_the_nearest_triangle_inside_the_height_band() {
+        let m = two_floors();
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let o = Vec3::new(1.5, 0.5, 10.0);
+        assert_eq!(m.ray(o, down, ZClip::OPEN), Some(5.0));
+        // The upper floor is cut away: the ray goes on to the lower one.
+        assert_eq!(m.ray(o, down, ZClip { min: 0.0, max: 3.0 }), Some(9.0));
+        assert_eq!(m.ray(o, down, ZClip { min: 6.0, max: 9.0 }), None);
+        // Beside the squares, and from below (two-sided).
+        assert_eq!(m.ray(Vec3::new(3.0, 1.0, 10.0), down, ZClip::OPEN), None);
+        assert_eq!(m.ray(Vec3::new(1.0, 1.0, -2.0), -down, ZClip::OPEN), Some(3.0));
+        // Obliquely: through (1, 1, 5) at 45°.
+        let d = Vec3::new(1.0, 0.0, -1.0).normalize();
+        let t = m.ray(Vec3::new(-2.0, 1.0, 8.0), d, ZClip::OPEN).unwrap();
+        assert!((t - 3.0 * 2f32.sqrt()).abs() < 1e-5, "{t}");
+    }
+
+    #[test]
+    fn mesh_pick_splits_a_big_mesh_across_threads_and_still_finds_the_nearest() {
+        // 300 × 300 cells of 0.1 m at z = 2, over the two floors' far corner.
+        let n = 301;
+        let pos: Vec<[f32; 3]> = (0..n * n).map(|i| [(i % n) as f32 * 0.1, (i / n) as f32 * 0.1, 2.0]).collect();
+        let mut idx = Vec::new();
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let a = (y * n + x) as u32;
+                idx.extend_from_slice(&[a, a + 1, a + n as u32 + 1, a, a + n as u32 + 1, a + n as u32]);
+            }
+        }
+        assert!(idx.len() > 3 * 65536);
+        let m = PickMesh::new(pos, idx);
+        let t = m.ray(Vec3::new(17.33, 22.71, 10.0), Vec3::new(0.0, 0.0, -1.0), ZClip::OPEN).unwrap();
+        assert!((t - 8.0).abs() < 1e-5, "{t}");
+        assert_eq!(m.ray(Vec3::new(31.0, 1.0, 10.0), Vec3::new(0.0, 0.0, -1.0), ZClip::OPEN), None);
     }
 }

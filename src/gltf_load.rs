@@ -43,6 +43,37 @@ pub struct CpuImage {
     /// Whether the sampler asks for repeat rather than clamp. Photogrammetry
     /// atlases clamp; a tiled façade texture repeats.
     pub repeat: bool,
+    /// Mip levels 1, 2, … down to 1×1, made on the decoding thread; empty to
+    /// have the GPU make them. NVIDIA's `glGenerateMipmap` takes 100–250 ms
+    /// for a 4096² texture, all of it on the main thread.
+    pub mips: Vec<Vec<u8>>,
+}
+
+/// The mip chain below an RGBA8 image, by 2×2 box filter, as
+/// `glGenerateMipmap` makes it; an odd last row or column is folded into its
+/// neighbour.
+pub fn box_mips(width: u32, height: u32, rgba: &[u8]) -> Vec<Vec<u8>> {
+    use rayon::prelude::*;
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let (mut w, mut h) = (width as usize, height as usize);
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let prev: &[u8] = out.last().map(Vec::as_slice).unwrap_or(rgba);
+        let mut next = vec![0u8; nw * nh * 4];
+        next.par_chunks_mut(nw * 4).enumerate().for_each(|(y, row)| {
+            let (y0, y1) = ((2 * y).min(h - 1), (2 * y + 1).min(h - 1));
+            for x in 0..nw {
+                let (x0, x1) = ((2 * x).min(w - 1), (2 * x + 1).min(w - 1));
+                for c in 0..4 {
+                    let at = |yy: usize, xx: usize| prev[(yy * w + xx) * 4 + c] as u32;
+                    row[x * 4 + c] = ((at(y0, x0) + at(y0, x1) + at(y1, x0) + at(y1, x1) + 2) / 4) as u8;
+                }
+            }
+        });
+        out.push(next);
+        (w, h) = (nw, nh);
+    }
+    out
 }
 
 pub struct CpuPrimitive {
@@ -914,7 +945,7 @@ impl<'a> Gltf<'a> {
                                         let sampler = usize_of(tex, "sampler").and_then(|s| samplers.get(s));
                                         let wrap = |k: &str| sampler.and_then(|s| s.get(k)).and_then(Value::as_u64).unwrap_or(10497);
                                         let repeat = wrap("wrapS") != 33071 || wrap("wrapT") != 33071;
-                                        out.images.push(CpuImage { width: img.width(), height: img.height(), rgba: img.into_raw(), repeat });
+                                        out.images.push(CpuImage { width: img.width(), height: img.height(), rgba: img.into_raw(), repeat, mips: Vec::new() });
                                         Some(out.images.len() - 1)
                                     }
                                     Err(e) => {
@@ -1277,6 +1308,25 @@ mod tests {
     fn linear_colours_are_encoded_for_display() {
         assert_eq!((linear_to_srgb(0.2159) * 255.0).round() as u8, 128);
         assert!((linear_to_srgb(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn box_mips_halve_down_to_one_texel_and_average() {
+        // 5 × 2: levels 2 × 1 and 1 × 1; the odd column is dropped.
+        let mut rgba = Vec::new();
+        for v in [0u8, 40, 100, 200, 255, 0, 40, 100, 200, 255] {
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        let m = box_mips(5, 2, &rgba);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].len(), 2 * 4);
+        assert_eq!(&m[0][0..4], &[20, 20, 20, 255]);
+        assert_eq!(&m[0][4..8], &[150, 150, 150, 255]);
+        assert_eq!(&m[1][..], &[85, 85, 85, 255]);
+        assert!(box_mips(1, 1, &[1, 2, 3, 4]).is_empty());
+        // A tall image keeps halving its height after the width is 1.
+        let tall = box_mips(1, 8, &[7; 32]);
+        assert_eq!(tall.iter().map(Vec::len).collect::<Vec<_>>(), vec![16, 8, 4]);
     }
 
     #[test]

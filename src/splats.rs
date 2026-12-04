@@ -511,7 +511,7 @@ fn float_texture(ctx: &mut dyn RenderingBackend, w: usize, h: usize) -> TextureI
 /// Run raw GL with `tex` bound, then put the binding back exactly as found:
 /// miniquad caches it and would otherwise skip a bind it believes is already
 /// in place.
-fn with_raw_texture(ctx: &mut dyn RenderingBackend, tex: TextureId, f: impl FnOnce(u32)) {
+pub(crate) fn with_raw_texture(ctx: &mut dyn RenderingBackend, tex: TextureId, f: impl FnOnce(u32)) {
     const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
     // Irrefutable where miniquad is built without Metal.
     #[allow(irrefutable_let_patterns)]
@@ -561,6 +561,72 @@ fn upload_texels(ctx: &mut dyn RenderingBackend, tex: TextureId, start: usize, d
 /// Back-to-front order along `front`, as the `float` indices the shader
 /// reads. Keys pack the depth's sortable bits above the index, so one
 /// parallel `u64` sort does it.
+/// The splats a viewer-space ray `o + t d` (`d` unit length) passes close
+/// enough to show through, appended as `(t, alpha)`: `t` where the splat is
+/// densest along the ray, alpha what it adds to the pixel there.
+///
+/// Under an orthographic camera the screen-space Gaussian the shader draws is
+/// exactly the 3D one's minimum Mahalanobis distance along the ray, so this
+/// is what was drawn, cut-offs included. The shader's 0.3 px² blur is added
+/// as 0.3 mpp² to the 3D covariance: an isotropic term projects onto the
+/// screen unchanged. `crop` is the box centres must lie in, when one applies.
+pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip, crop: Option<(Vec3, Vec3)>, out: &mut Vec<(f32, f32)>) {
+    let blur = 0.3 * mpp * mpp;
+    let found: Vec<(f32, f32)> = (0..tex.len())
+        .into_par_iter()
+        .filter_map(|i| {
+            let [cx, cy, cz, _] = tex.t0[i];
+            let mu = Vec3::new(cx, cy, cz);
+            if !z_clip.contains(mu.z) || crop.is_some_and(|(lo, hi)| mu.cmplt(lo).any() || mu.cmpgt(hi).any()) {
+                return None;
+            }
+            // From the ray's closest point to the centre: |p|² − (p·d)² would
+            // cancel away the centimetres a few hundred metres out in f32.
+            let tc = (mu - o).dot(d);
+            let q = o + d * tc - mu;
+            let ([xx, xy, xz, alpha], [yy, yz, zz, _]) = (tex.t1[i], tex.t2[i]);
+            let (xx, yy, zz) = (xx + blur, yy + blur, zz + blur);
+            // Beyond three sigma of the widest axis, nothing is drawn.
+            if q.length_squared() > 9.0 * (xx + yy + zz) {
+                return None;
+            }
+            let cov = Mat3::from_cols(Vec3::new(xx, xy, xz), Vec3::new(xy, yy, yz), Vec3::new(xz, yz, zz));
+            if cov.determinant() <= 0.0 {
+                return None;
+            }
+            let inv = cov.inverse();
+            let (ad, aq) = (inv * d, inv * q);
+            let dad = d.dot(ad);
+            if dad <= 0.0 || !dad.is_finite() {
+                return None;
+            }
+            let qad = q.dot(ad);
+            let m2 = q.dot(aq) - qad * qad / dad;
+            if m2 > 9.0 {
+                return None;
+            }
+            let a = alpha * (-0.5 * m2.max(0.0)).exp();
+            (a >= 1.0 / 255.0).then_some((tc - qad / dad, a))
+        })
+        .collect();
+    out.extend(found);
+}
+
+/// Where the splats along a ray reach half opacity together, front to back:
+/// the median depth 3DGS work takes as a splat scene's surface. `None` when
+/// they never do — the pixel is more background than splat.
+pub fn median_depth(cands: &mut [(f32, f32)]) -> Option<f32> {
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut through = 1.0f32;
+    for &(t, a) in cands.iter() {
+        through *= 1.0 - a;
+        if through <= 0.5 {
+            return Some(t);
+        }
+    }
+    None
+}
+
 fn sort_order(centers: &[[f32; 3]], front: [f32; 3]) -> Vec<f32> {
     let f = Vec3::from(front);
     let mut keys: Vec<u64> = centers
@@ -874,6 +940,8 @@ pub struct SplatCloud {
     sort_rx: mpsc::Receiver<(Vec<f32>, [f32; 3])>,
     sorted_for: [f32; 3],
     sort_pending: bool,
+    /// The splats again, for Point Info: 48 bytes each.
+    texels: SplatTexels,
 }
 
 impl SplatCloud {
@@ -974,7 +1042,20 @@ impl SplatCloud {
             sort_rx,
             sorted_for: front.to_array(),
             sort_pending: false,
+            texels,
         }
+    }
+
+
+    /// Point Info: how far along the viewer-space ray `o + t d` these splats
+    /// reach half opacity, as drawn (crop, height band); see [`median_depth`].
+    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip) -> Option<f32> {
+        if !self.visible {
+            return None;
+        }
+        let mut cands = Vec::new();
+        ray_candidates(&self.texels, o, d, mpp, z_clip, self.crop.then_some((self.crop_lo, self.crop_hi)), &mut cands);
+        median_depth(&mut cands)
     }
 
     pub fn name(&self) -> String {
@@ -1284,6 +1365,69 @@ pub(crate) mod tests {
         let order = sort_order(&f.local, [0.3, 0.2, -0.93]);
         println!("sorted in {:?}", t.elapsed());
         assert_eq!(order.len(), f.local.len());
+    }
+
+    fn one(center: [f32; 3], cov: [f32; 6], alpha: u8) -> SplatTexels {
+        let mut t = SplatTexels::default();
+        t.push(center, cov, [255, 255, 255, alpha]);
+        t
+    }
+
+    const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
+    const ROUND: [f32; 6] = [0.01, 0.0, 0.0, 0.01, 0.0, 0.01];
+
+    #[test]
+    fn a_ray_meets_opaque_splats_at_their_centre_and_faint_ones_not_at_all() {
+        let mut c = Vec::new();
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        assert_eq!(c.len(), 1);
+        assert!((c[0].0 - 10.0).abs() < 1e-5 && c[0].1 > 0.99, "{c:?}");
+        assert!((median_depth(&mut c).unwrap() - 10.0).abs() < 1e-5);
+        // One sigma off the axis: dimmer by exp(-1/2), same depth.
+        let mut c = Vec::new();
+        ray_candidates(&one([0.1, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        assert!((c[0].1 - (-0.5f32).exp()).abs() < 1e-3, "{c:?}");
+        // Beyond three sigma nothing is drawn, so nothing is met.
+        let mut c = Vec::new();
+        ray_candidates(&one([0.35, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        assert!(c.is_empty());
+        // Cut by the height band, or cropped.
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip { min: 1.0, max: 2.0 }, None, &mut c);
+        let crop = Some((Vec3::splat(1.0), Vec3::splat(2.0)));
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, crop, &mut c);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn the_surface_is_where_the_splats_reach_half_opacity() {
+        let mut t = one([0.0, 0.0, 0.0], ROUND, 102);
+        t.append(one([0.0, 0.0, -1.0], ROUND, 102));
+        let o = Vec3::new(0.0, 0.0, 10.0);
+        let mut c = Vec::new();
+        ray_candidates(&t, o, DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        // 0.4 lets 0.6 through, the second 0.36: half is passed at the second.
+        assert!((median_depth(&mut c).unwrap() - 11.0).abs() < 1e-4);
+        let mut c = Vec::new();
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 102), o, DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        assert_eq!(median_depth(&mut c), None);
+    }
+
+    #[test]
+    fn a_flat_splat_is_met_where_the_ray_crosses_its_plane() {
+        // A 1 m disc, 1 mm thick, in the plane z = x; looked at from above at
+        // x = 0.3, it is met at z = 0.3, not at its centre's height.
+        let (thin, s) = (1.0e-6f32, 0.5f32);
+        let cov = [s + s * thin, 0.0, s - s * thin, 1.0, 0.0, s + s * thin];
+        let mut c = Vec::new();
+        ray_candidates(&one([0.0, 0.0, 0.0], cov, 255), Vec3::new(0.3, 0.0, 10.0), DOWN, 0.0001, ZClip::OPEN, None, &mut c);
+        let t = median_depth(&mut c).unwrap();
+        assert!((t - 9.7).abs() < 1e-3, "{t}");
+        // Centred far down the ray from where it starts, in f32.
+        let far = Vec3::new(400.0, 300.0, 0.0);
+        let mut c = Vec::new();
+        ray_candidates(&one(far.to_array(), cov, 255), far + Vec3::new(0.3, 0.0, 10.0), DOWN, 0.0001, ZClip::OPEN, None, &mut c);
+        let t = median_depth(&mut c).unwrap();
+        assert!((t - 9.7).abs() < 2e-3, "{t}");
     }
 
     #[test]

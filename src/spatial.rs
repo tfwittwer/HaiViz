@@ -395,8 +395,7 @@ impl SpatialGrid {
     ///
     /// Returns the **frontmost** qualifying point — the smallest distance along
     /// the ray, not the smallest distance to it. That is what picking means
-    /// from an oblique view: `max_dist` is the tolerance, the same role screen
-    /// distance plays in `find_nearest_point`, and within that tolerance the
+    /// from an oblique view: `max_dist` is the tolerance, and within it the
     /// operator means the surface facing them, not whatever happens to sit a
     /// millimetre closer to the ray axis on the far side of the wall.
     ///

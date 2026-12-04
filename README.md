@@ -6,7 +6,7 @@ A point-cloud viewer for LAS / LAZ data, built with
 orthographic camera, extracts vertical cross sections, overlays polylines, lets
 you reclassify points by hand, and exports the result with chosen classes
 filtered out. Alongside the clouds it shows 3D Tiles (meshes, point clouds
-and Gaussian splats) and Gaussian-splat PLYs, for looking at — see
+and Gaussian splats), OBJ meshes and Gaussian-splat PLYs, for looking at — see
 [Meshes and splats](#meshes-and-splats).
 
 ![haiviz screenshot](docs/haiviz.png)
@@ -95,22 +95,39 @@ own **Unload** control.
 You can create COPC files out of conventional LAZ files with [copc-converter](https://github.com/360-geo/copc-converter).
 
 A 3D Tiles `tileset.json` (or the folder holding it, if the folder has no
-LAS/LAZ in it) or a Gaussian-splat `.ply` can be passed as `PATH` too, and is
-loaded as in [Meshes and splats](#meshes-and-splats).
+LAS/LAZ in it), an `.obj` mesh or a Gaussian-splat `.ply` can be passed as
+`PATH` too, and is loaded as in [Meshes and splats](#meshes-and-splats).
 
 ## Meshes and splats
 
 ```sh
 cargo run --release -- /path/to/tiles/tileset.json
+cargo run --release -- /path/to/mesh.obj
 cargo run --release -- /path/to/splats.ply
 ```
 
-Both are layers beside the point clouds, in any loading mode: open them with
-**Open tileset / splats…** in the **Meshes & splats** section, **Open file…**,
+All are layers beside the point clouds, in any loading mode: open them with
+**Open tileset / mesh / splats…** in the **Meshes & splats** section, **Open file…**,
 drag & drop or `PATH`, and they land in the clouds' coordinate frame. They are
 depth-tested against the points both ways, cut by the **Height filter**, and
-framed by **Zoom All**. They are for looking at only: Point Info, Measure,
-snapping, sections, classification and export all work on the points alone.
+framed by **Zoom All**. **Point Info** reads coordinates off them (below);
+Measure, snapping, sections, classification and export work on the points
+alone.
+
+**Point Info** on a mesh gives the point where the line of sight meets its
+surface; on splats, where the splats along it reach half opacity together
+(their median depth, the usual way to give a splat scene a surface). Both
+follow what is drawn: the detail on screen, the **Height filter**, **Crop
+floaters**, hidden layers. Where a cloud point is under the cursor and not
+behind that surface, the cloud point is shown instead, with its attributes;
+hide the cloud to read the layer. Point content in tilesets (`pnts`) is not
+picked. Picking keeps a copy of the meshes' triangles and of the splats in
+memory (48 bytes a splat).
+
+- On splats seen from well off the directions they were trained from, the
+  depth can land in the haze of faint splats in front of the surface, a metre
+  or more above it — the pixel there really is half haze. From above, on a
+  scene trained from nadir images, it lands within centimetres of the lidar.
 
 **3D Tiles** (1.1, and 1.0's `b3dm`, `pnts` and `cmpt` content) stream by
 screen-space error: finer tiles load as you zoom in, on background threads, and
@@ -148,6 +165,26 @@ the default 1 px streams them about as densely as a COPC cloud.
   versions 2 and 3, implicit tiling, and `i3dm` content.
   A tile that cannot be read is counted under the tileset with the reason.
 
+**OBJ meshes** are read whole, with their MTL and textures, and uploaded
+once: there is no level of detail, so a mesh is as large on the GPU as its
+textures are (24 pages of 4096² come to about 2 GB). Faces may be any polygon,
+with `v`, `v/vt`, `v/vt/vn` or `v//vn` corners, negative indices included.
+Vertex colours (`v x y z r g b`) are read; of the MTL, `Kd`, `map_Kd`
+(PNG / JPEG / WebP) and `illum`. A textured material shows its texture as is,
+neither tinted by `Kd` nor by the vertex colours; where a mesh has both,
+**Colour** switches between the texture and the vertex colours. Missing
+textures and materials are listed under the mesh, which is drawn plain where
+they are. **Lighting** as for tiles: a textured or vertex-coloured mesh counts
+as baked (unlit), a plain one is lit; normals are computed where the file
+has none.
+
+- A `# origin X Y Z` line in the header — as every OBJ `haires` writes has,
+  with world = vertex + origin — places the mesh in RD/NAP. Without one the
+  vertices are taken as they are, in the clouds' CRS.
+- OBJ has no up axis of its own; it is read z-up, as survey software writes
+  it. A y-up export from a modelling tool lies on its side.
+- Lines, points and curves (`l`, `p`, `curv`) are skipped, with a count.
+
 **Gaussian splats** are read from the uncompressed PLY that 3DGS trainers
 write (Inria, Brush, gsplat, nerfstudio). They are drawn as ellipses, sorted
 back to front whenever the view turns. Colour is the base (DC) colour; the
@@ -167,8 +204,8 @@ Everything lives in one panel docked to the left of the window, with
 collapsible sections:
 
 - **Controls** — camera, colouring, height filter, cross sections, measure;
-- **Meshes & splats** — 3D Tiles (meshes and points) and Gaussian splats,
-  with their detail, budget and lighting;
+- **Meshes & splats** — 3D Tiles (meshes and points), OBJ meshes and
+  Gaussian splats, with their detail, budget and lighting;
 - **Classes** — labels, colours and visibility per class, and the class
   definition files;
 - **Classification** — the lasso tools, **Undo last op** and **Export**, which
@@ -898,6 +935,13 @@ If no `classes.txt` is present, built-in default labels and colours are used.
 |-------|--------|
 | **Measure** → click A, click B | Distance + slope |
 | **Point Info** → click | Inspect a point's attributes |
+
+Both take the frontmost point under the cursor — the first along the line of
+sight, in the thinnest tube around it that holds a point, out to 16 pixels —
+so from an oblique view they land on the surface pointed at, not on a point
+behind it seen through a gap. Hidden classes and points outside the
+**Height filter** are passed over. Point Info also reads meshes and splats;
+see [Meshes and splats](#meshes-and-splats).
 
 ## License
 

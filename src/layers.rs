@@ -1,16 +1,17 @@
 //! Meshes and splats: what haiviz draws beside the point clouds without them
-//! being points.
+//! being points — 3D Tiles tilesets, OBJ meshes and Gaussian splats.
 //!
 //! These layers are for looking at. They share the clouds' viewer origin, so a
 //! tileset or a splat in the same CRS lands on the cloud, and they are
-//! depth-tested against it both ways. They are not part of anything that works
-//! on points: picking, snapping, sections, classification and export all see
-//! only the clouds.
+//! depth-tested against it both ways. Point Info reads coordinates off their
+//! meshes and splats ([`Layers::pick`]); everything else that works on points
+//! — Measure, snapping, sections, classification and export — sees only the
+//! clouds.
 //!
 //! Draw order: a tileset's points go in the cloud's own point pass, so EDL
 //! and the point size apply to them as to the clouds. After that pass (and
-//! after EDL's composite and depth replay, when EDL is on): opaque meshes,
-//! then splats blended back to front over everything, testing depth but not
+//! after EDL's composite and depth replay, when EDL is on): opaque meshes
+//! (tilesets', then OBJs), then splats blended back to front over everything, testing depth but not
 //! writing it.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use egui_macroquad::egui;
 use glam::Vec3;
 use miniquad::*;
 
+use crate::obj_mesh::{self, ObjColour, ObjDesc, ObjMesh};
 use crate::raw_miniquad::ZClip;
 use crate::splats::{self, SplatCloud, SplatFile};
 use crate::tiles3d::{Detail, Lighting, Tileset, TilesetDesc};
@@ -27,6 +29,7 @@ pub enum LoadKind {
     /// LAS / LAZ / COPC, or a folder of tiles: the existing loaders.
     PointCloud,
     Tileset(PathBuf),
+    Obj(PathBuf),
     Splats(PathBuf),
     Unsupported(String),
 }
@@ -57,6 +60,7 @@ pub fn classify(p: &Path) -> LoadKind {
     let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("json") => LoadKind::Tileset(p.to_path_buf()),
+        Some("obj") => LoadKind::Obj(p.to_path_buf()),
         Some("ply") if splats::is_splat_ply(p) => LoadKind::Splats(p.to_path_buf()),
         Some("ply") => LoadKind::Unsupported(format!(
             "{}: not a Gaussian-splat PLY (no scale_0 / rot_0 / opacity)",
@@ -69,6 +73,7 @@ pub fn classify(p: &Path) -> LoadKind {
 /// A layer read from disk, before the viewer origin is known.
 pub enum Prepared {
     Tileset(TilesetDesc),
+    Obj(ObjDesc),
     Splats(SplatFile),
 }
 
@@ -76,31 +81,44 @@ impl Prepared {
     pub fn world_bounds(&self) -> ([f64; 3], [f64; 3]) {
         let (lo, hi) = match self {
             Prepared::Tileset(d) => d.world_bounds(),
+            Prepared::Obj(o) => o.world_bounds(),
             Prepared::Splats(s) => s.core_bounds(),
         };
         (lo.to_array(), hi.to_array())
     }
 }
 
-/// Read a layer's file. Blocking, as LAS loads are: a 4-million-splat PLY
-/// takes a second or two.
+/// Read a layer's file. Blocking, as LAS loads are: a 4-million-splat PLY,
+/// or an OBJ with two dozen texture pages, takes a second or two.
 pub fn prepare(kind: LoadKind) -> Result<Prepared, String> {
     match kind {
         LoadKind::Tileset(p) => Tileset::open(&p).map(Prepared::Tileset),
+        LoadKind::Obj(p) => obj_mesh::read_obj(&p).map(Prepared::Obj),
         LoadKind::Splats(p) => splats::read_ply(&p).map(Prepared::Splats),
         LoadKind::Unsupported(e) => Err(e),
         LoadKind::PointCloud => Err("not a mesh or splat file".into()),
     }
 }
 
+/// What Point Info found on a layer.
+pub struct LayerHit {
+    /// Along the ray given to [`Layers::pick`], from its origin.
+    pub t: f32,
+    pub layer: String,
+    /// "mesh" or "splats".
+    pub what: &'static str,
+}
+
 #[derive(Clone, Copy)]
 enum LayerRef {
     Tileset(usize),
+    Obj(usize),
     Splats(usize),
 }
 
 pub struct Layers {
     pub tilesets: Vec<Tileset>,
+    pub objs: Vec<ObjMesh>,
     pub splats: Vec<SplatCloud>,
     /// Refine a tile while its geometric error spans more than this many
     /// physical pixels. 3D Tiles viewers default to 16 for perspective views;
@@ -124,6 +142,7 @@ impl Default for Layers {
     fn default() -> Self {
         Layers {
             tilesets: Vec::new(),
+            objs: Vec::new(),
             splats: Vec::new(),
             max_sse: 8.0,
             point_sse: 1.0,
@@ -139,12 +158,13 @@ impl Default for Layers {
 
 impl Layers {
     pub fn is_empty(&self) -> bool {
-        self.tilesets.is_empty() && self.splats.is_empty()
+        self.tilesets.is_empty() && self.objs.is_empty() && self.splats.is_empty()
     }
 
     pub fn attach(&mut self, ctx: &mut dyn RenderingBackend, p: Prepared, origin: [f64; 3], front: Vec3) {
         match p {
             Prepared::Tileset(d) => self.tilesets.push(Tileset::attach(ctx, d, origin)),
+            Prepared::Obj(o) => self.objs.push(ObjMesh::attach(ctx, o, origin)),
             Prepared::Splats(s) => self.splats.push(SplatCloud::attach(ctx, s, origin, front)),
         }
         self.status = None;
@@ -156,6 +176,7 @@ impl Layers {
             .tilesets
             .iter()
             .map(|t| t.world_bounds())
+            .chain(self.objs.iter().map(|o| o.world_bounds()))
             .chain(self.splats.iter().map(|s| s.world_bounds()));
         let o = glam::DVec3::from(origin);
         let mut out: Option<(Vec3, Vec3)> = None;
@@ -169,20 +190,59 @@ impl Layers {
         out
     }
 
-    /// Apply an Unload pressed in last frame's panel.
-    pub fn apply_unload(&mut self, ctx: &mut dyn RenderingBackend) {
+    /// The nearest mesh surface or splat surface under a viewer-space ray
+    /// `o + t d` (`d` unit length), among the layers shown and as drawn:
+    /// cut by the height band, splats cropped, tiles at the detail on screen.
+    /// A splat surface is where the splats along the ray reach half opacity.
+    /// `mpp` is metres per physical pixel. Tileset point content is not
+    /// searched. `t` may be negative for splats centred behind `o`.
+    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip) -> Option<LayerHit> {
+        let mut best: Option<LayerHit> = None;
+        let mut offer = |t: f32, layer: &dyn Fn() -> String, what: &'static str| {
+            if best.as_ref().is_none_or(|b| t < b.t) {
+                best = Some(LayerHit { t, layer: layer(), what });
+            }
+        };
+        for ts in &self.tilesets {
+            if let Some((t, what)) = ts.pick(o, d, mpp, z_clip) {
+                offer(t, &|| ts.name(), what);
+            }
+        }
+        for m in &self.objs {
+            if let Some(t) = m.pick(o, d, z_clip) {
+                offer(t, &|| m.name(), "mesh");
+            }
+        }
+        for s in &self.splats {
+            if let Some(t) = s.pick(o, d, mpp, z_clip) {
+                offer(t, &|| s.name(), "splats");
+            }
+        }
+        best
+    }
+
+    /// Apply an Unload pressed in last frame's panel. Whether one was.
+    pub fn apply_unload(&mut self, ctx: &mut dyn RenderingBackend) -> bool {
         match self.unload.take() {
             Some(LayerRef::Tileset(i)) if i < self.tilesets.len() => {
                 let t = self.tilesets.remove(i);
                 ::log::info!("Unloading tileset {}", t.path.display());
                 t.unload(ctx);
+                true
+            }
+            Some(LayerRef::Obj(i)) if i < self.objs.len() => {
+                let o = self.objs.remove(i);
+                ::log::info!("Unloading mesh {}", o.path.display());
+                o.unload(ctx);
+                true
             }
             Some(LayerRef::Splats(i)) if i < self.splats.len() => {
                 let s = self.splats.remove(i);
                 ::log::info!("Unloading splats {}", s.path.display());
                 s.unload(ctx);
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -225,6 +285,9 @@ impl Layers {
         for t in &self.tilesets {
             t.draw(ctx, view_proj, light, self.lighting, z_clip);
         }
+        for o in &self.objs {
+            o.draw(ctx, view_proj, light, self.lighting, z_clip);
+        }
         // Splats last: they blend over everything opaque.
         for t in &self.tilesets {
             t.draw_splats(ctx, view_proj, (vp.2 as f32, vp.3 as f32), z_clip);
@@ -236,10 +299,11 @@ impl Layers {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, pending_loads: &mut Vec<String>) {
-        if ui.button("Open tileset / splats…").clicked()
+        if ui.button("Open tileset / mesh / splats…").clicked()
             && let Some(paths) = rfd::FileDialog::new()
-                .add_filter("Meshes and splats", &["json", "ply"])
+                .add_filter("Meshes and splats", &["json", "obj", "ply"])
                 .add_filter("3D Tiles tileset", &["json"])
+                .add_filter("OBJ mesh", &["obj"])
                 .add_filter("Gaussian splats", &["ply"])
                 .pick_files()
         {
@@ -249,7 +313,7 @@ impl Layers {
             ui.colored_label(egui::Color32::LIGHT_RED, s);
         }
         if self.is_empty() {
-            ui.label("A 3D Tiles tileset.json (or its folder) or a Gaussian-splat .ply.");
+            ui.label("A 3D Tiles tileset.json (or its folder), an OBJ mesh or a Gaussian-splat .ply.");
             return;
         }
         for (i, t) in self.tilesets.iter_mut().enumerate() {
@@ -302,6 +366,36 @@ impl Layers {
             }
             if let Some(crs) = &t.esri_crs {
                 ui.label(format!("  placed in {crs} (ESRI_crs)"));
+            }
+        }
+        for (i, o) in self.objs.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut o.visible, "").on_hover_text("Show / hide this mesh");
+                ui.label(o.name()).on_hover_text(o.path.display().to_string());
+                if ui.button("Unload").clicked() {
+                    self.unload = Some(LayerRef::Obj(i));
+                }
+            });
+            let placed = match o.origin {
+                Some(p) => format!(", placed by its # origin at ({:.0}, {:.0})", p.x, p.y),
+                None => ", file coordinates".to_string(),
+            };
+            ui.label(format!(
+                "  {:.2} M triangles, {} textures, {:.0} MB{placed}",
+                o.triangles as f64 / 1e6,
+                o.textures,
+                o.gpu_bytes as f64 / (1 << 20) as f64,
+            ));
+            if o.has_texture && o.has_vertex_colours {
+                ui.horizontal(|ui| {
+                    ui.label("  Colour:");
+                    ui.selectable_value(&mut o.colour, ObjColour::Texture, "Texture");
+                    ui.selectable_value(&mut o.colour, ObjColour::VertexColours, "Vertex colours");
+                });
+            }
+            if let Some(w) = o.warnings.first() {
+                ui.colored_label(egui::Color32::YELLOW, format!("  {} warnings: {w}", o.warnings.len()))
+                    .on_hover_text(o.warnings.join("\n"));
             }
         }
         for (i, s) in self.splats.iter_mut().enumerate() {
@@ -365,7 +459,7 @@ impl Layers {
                     );
             });
         }
-        if has_mesh {
+        if has_mesh || !self.objs.is_empty() {
             ui.horizontal(|ui| {
                 ui.label("Lighting:");
                 egui::ComboBox::from_id_salt("mesh_lighting")

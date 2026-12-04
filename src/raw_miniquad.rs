@@ -791,39 +791,6 @@
             }
         }
 
-        pub fn find_nearest_point(
-            &self,
-            view_proj: &glam::Mat4,
-            screen_x: f32,
-            screen_y: f32,
-            screen_w: f32,
-            screen_h: f32,
-        ) -> Option<usize> {
-            let ndc_x = screen_x / screen_w * 2.0 - 1.0;
-            let ndc_y = 1.0 - screen_y / screen_h * 2.0;
-
-            let mut best_idx = None;
-            let mut best_dist = f32::MAX;
-
-            for (i, pos) in self.positions.iter().enumerate() {
-                // A clipped or hidden point is not merely invisible — it must
-                // not be pickable either, or Measure and Point Info would
-                // silently snap to geometry the operator cannot see.
-                if !self.z_clip.contains(pos[2]) { continue; }
-                if !self.class_vis.contains(effective_class(&self.cloud.points[i])) { continue; }
-                let p = *view_proj * glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
-                let px = p.x / p.w;
-                let py = p.y / p.w;
-                let dist = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_idx = Some(i);
-                }
-            }
-
-            best_idx
-        }
-
         /// Point-visibility test for every indexed query on this stage.
         ///
         /// The `ZClip` doctrine — a clipped point cannot be measured, inspected
@@ -843,9 +810,9 @@
 
         /// Frontmost point within `max_dist` of a viewer-space ray.
         ///
-        /// Unlike `find_nearest_point`, which ranks by screen distance, this is
-        /// a true 3D query — which is what makes digitising work from an
-        /// oblique camera instead of only from directly above.
+        /// A true 3D query rather than a screen-distance one — which is what
+        /// makes digitising and picking work from an oblique camera instead
+        /// of only from directly above.
         #[allow(dead_code)]
         pub fn snap_nearest_ray(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> Option<RayHit> {
             self.index.nearest_ray(&self.positions, origin, dir, max_dist, self.snap_filter())
@@ -1325,37 +1292,6 @@
                     ctx.buffer_update(chunk.bindings.vertex_buffers[1], BufferSource::slice(&chunk_colors));
                 }
             }
-        }
-
-        pub fn find_nearest_point(
-            &self,
-            view_proj: &glam::Mat4,
-            screen_x: f32, screen_y: f32,
-            screen_w: f32, screen_h: f32,
-        ) -> Option<(usize, usize)> {
-            let ndc_x = screen_x / screen_w * 2.0 - 1.0;
-            let ndc_y = 1.0 - screen_y / screen_h * 2.0;
-
-            let mut best: Option<(usize, usize)> = None;
-            let mut best_dist = f32::MAX;
-
-            for (tile_idx, loaded) in self.loaded.iter().enumerate() {
-                if let Some(lt) = loaded {
-                    for (i, pos) in lt.positions.iter().enumerate() {
-                        if !self.z_clip.contains(pos[2]) { continue; }
-                        if !self.class_vis.contains(effective_class(&lt.cloud.points[i])) { continue; }
-                        let p = *view_proj * glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
-                        let px = p.x / p.w;
-                        let py = p.y / p.w;
-                        let dist = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
-                        if dist < best_dist {
-                            best_dist = dist;
-                            best = Some((tile_idx, i));
-                        }
-                    }
-                }
-            }
-            best
         }
 
         /// Frontmost point within `max_dist` of a viewer-space ray, across
@@ -2792,36 +2728,6 @@
 
         pub fn loaded_node_count(&self) -> usize {
             self.loaded_nodes.len()
-        }
-
-        /// Returns `(point, viewer_pos, ndc_dist_sq)` for the loaded point closest
-        /// to the given screen coordinate.  The distance is returned so callers with
-        /// multiple stages can pick the globally nearest point.
-        pub fn find_nearest_point(
-            &self,
-            view_proj: &glam::Mat4,
-            screen_x: f32, screen_y: f32,
-            screen_w: f32, screen_h: f32,
-        ) -> Option<(&Point, glam::Vec3, f32)> {
-            let ndc_x = screen_x / screen_w * 2.0 - 1.0;
-            let ndc_y = 1.0 - screen_y / screen_h * 2.0;
-            let mut best_dist = f32::MAX;
-            let mut best: Option<(&Point, glam::Vec3, f32)> = None;
-            for node in self.loaded_nodes.values() {
-                for (i, pos) in node.positions.iter().enumerate() {
-                    if !self.z_clip.contains(pos[2]) { continue; }
-                    if !self.class_vis.contains(effective_class(&node.points[i])) { continue; }
-                    let p = *view_proj * glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
-                    let px = p.x / p.w;
-                    let py = p.y / p.w;
-                    let dist = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best = Some((&node.points[i], glam::Vec3::from(*pos), dist));
-                    }
-                }
-            }
-            best
         }
 
         /// Frontmost point within `max_dist` of a viewer-space ray, across
