@@ -415,8 +415,16 @@ impl Layers {
                 ),
                 None => ", file coordinates".to_string(),
             };
-            ui.label(format!("  {:.2} M splats{placed}", s.count as f64 / 1e6))
-                .on_hover_text(format!("{} fully transparent splats skipped", s.dropped));
+            let mip = if s.antialiased { ", antialiased" } else { "" };
+            ui.label(format!("  {:.2} M splats{mip}{placed}", s.count as f64 / 1e6)).on_hover_text(format!(
+                "{} fully transparent splats skipped{}",
+                s.dropped,
+                if s.antialiased {
+                    "\nTrained antialiased (Mip-Splatting's 2-D filter, the PLY's SplatRenderMode: mip) and drawn so"
+                } else {
+                    ""
+                }
+            ));
             ui.checkbox(&mut s.crop, "Crop floaters").on_hover_text(
                 "Hide splats centred well outside the scene: the large faint background splats \
                  training leaves around it, which an orthographic view puts in front of everything.",

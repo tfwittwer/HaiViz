@@ -189,6 +189,15 @@ view-dependent spherical-harmonic bands are not used. A `scene.json` with
 above it places the splats in
 RD/NAP; without one the PLY's coordinates are used as they are.
 
+Splats trained antialiased (Mip-Splatting's 2-D filter: Brush's `--render-mode
+mip`, which writes `comment SplatRenderMode: mip` into the PLY, or SPZ tiles with
+the antialiased flag) are drawn the way they were trained: a 0.1 px² blur instead
+of the usual 0.3, with each splat's opacity scaled by how much the blur widened
+it. The panel says "antialiased" beside the splat count. Drawn the classic way
+they lose detail even where the cameras were (2.5 dB on a drone scene); drawn
+antialiased, views from farther away than the cameras stay clean instead of
+turning into a whitish haze.
+
 **Crop floaters** (on by default) hides splats centred well outside the scene:
 training surrounds a scene with large, faint background splats, and under an
 orthographic camera every one along the line of sight lands in front of it.

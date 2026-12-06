@@ -725,7 +725,9 @@ impl<'a> Gltf<'a> {
     /// The splats of a `KHR_gaussian_splatting` primitive, in accessor space;
     /// `None` for any other primitive. SPZ-compressed under either name the
     /// extension has had, or plain accessors.
-    fn gaussian_splats(&self, prim: &Value) -> Result<Option<Vec<SplatRow>>, String> {
+    /// A splat primitive's splats, and whether they were trained antialiased
+    /// (SPZ's flag; plain accessors cannot say).
+    fn gaussian_splats(&self, prim: &Value) -> Result<Option<(Vec<SplatRow>, bool)>, String> {
         let prim_ext = prim.get("extensions");
         let gs = prim_ext.and_then(|e| e.get("KHR_gaussian_splatting"));
         let is_spz = |k: &str| k.starts_with("KHR_gaussian_splatting_compression_spz") || k == "KHR_spz_gaussian_splats_compression";
@@ -799,7 +801,7 @@ impl<'a> Gltf<'a> {
                 ],
             ));
         }
-        Ok(Some(rows))
+        Ok(Some((rows, false)))
     }
 
     /// `COLOR_0` as sRGB bytes (glTF stores it linear), or white.
@@ -847,8 +849,12 @@ impl<'a> Gltf<'a> {
                 if prim.get("extensions").and_then(|e| e.get("KHR_draco_mesh_compression")).is_some() {
                     return Err("KHR_draco_mesh_compression is not supported".into());
                 }
-                if let Some(rows) = self.gaussian_splats(prim)? {
-                    out.splats.push(splats_to_viewer(&rows, &full, origin));
+                if let Some((rows, antialiased)) = self.gaussian_splats(prim)? {
+                    let mut t = splats_to_viewer(&rows, &full, origin);
+                    if antialiased {
+                        t.set_antialiased();
+                    }
+                    out.splats.push(t);
                     continue;
                 }
                 // 0 is POINTS; 4, 5 and 6 are triangles, strips and fans.

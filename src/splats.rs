@@ -21,6 +21,14 @@
 //! Colour is the SH DC term only; the view-dependent bands are read past.
 //! For an inspection viewer that loses glints, not geometry.
 //!
+//! Splats trained antialiased (Mip-Splatting's 2-D filter: Brush's `mip`
+//! render mode, which its PLY comment `SplatRenderMode: mip` names, or SPZ's
+//! antialiased flag) are drawn as they were trained: a 0.1 px² blur instead
+//! of 0.3, and each splat's opacity scaled by √(det Σ / det(Σ + blur)), so a
+//! splat smaller than a pixel adds what it covers, not a whole pixel. Drawn
+//! the classic way they lose 2.5–3 dB at the training views (Gouwebrug,
+//! 2026-12-06); classic splats drawn antialiased lose as much.
+//!
 //! The same renderer draws splats streamed from 3D Tiles: [`SplatAtlas`]
 //! keeps every resident tile's splats in one set of textures, so a single
 //! sort and a single draw cover all the tiles on screen and nothing seams
@@ -107,6 +115,8 @@ pub struct SplatFile {
     /// Splats skipped as fully transparent.
     pub dropped: usize,
     pub georef: Georef,
+    /// Trained antialiased: the PLY's comment `SplatRenderMode: mip`.
+    pub antialiased: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -178,14 +188,15 @@ pub fn is_splat_ply(path: &Path) -> bool {
     let Ok(f) = std::fs::File::open(path) else { return false };
     let mut r = BufReader::new(f);
     match read_header(&mut r) {
-        Ok(elements) => elements
+        Ok((elements, _)) => elements
             .iter()
             .any(|e| e.name == "vertex" && e.prop("scale_0").is_some() && e.prop("rot_0").is_some() && e.prop("opacity").is_some()),
         Err(_) => false,
     }
 }
 
-fn read_header(r: &mut impl BufRead) -> Result<Vec<PlyElement>, String> {
+/// The elements and the comment lines (without `comment `).
+fn read_header(r: &mut impl BufRead) -> Result<(Vec<PlyElement>, Vec<String>), String> {
     let mut line = String::new();
     let next = |r: &mut dyn BufRead, line: &mut String| -> Result<(), String> {
         line.clear();
@@ -200,6 +211,7 @@ fn read_header(r: &mut impl BufRead) -> Result<Vec<PlyElement>, String> {
         return Err("not a PLY file".into());
     }
     let mut elements: Vec<PlyElement> = Vec::new();
+    let mut comments = Vec::new();
     let mut binary_le = false;
     loop {
         next(r, &mut line)?;
@@ -229,6 +241,7 @@ fn read_header(r: &mut impl BufRead) -> Result<Vec<PlyElement>, String> {
                 e.props.push((name, ty, e.stride));
                 e.stride += ty.size();
             }
+            Some("comment") => comments.push(line.trim_end()["comment".len()..].trim().to_string()),
             Some("end_header") => break,
             _ => {}
         }
@@ -236,7 +249,7 @@ fn read_header(r: &mut impl BufRead) -> Result<Vec<PlyElement>, String> {
     if !binary_le {
         return Err("PLY has no format line".into());
     }
-    Ok(elements)
+    Ok((elements, comments))
 }
 
 /// One decoded splat: centre, covariance, colour.
@@ -261,7 +274,8 @@ pub fn transform_covariance(l: &Mat3, v: [f32; 6]) -> [f32; 6] {
 
 /// Splats in the layout the shader reads: three texels each.
 /// `t0` = centre (viewer space) and colour packed as r·65536 + g·256 + b;
-/// `t1` = xx, xy, xz, alpha; `t2` = yy, yz, zz.
+/// `t1` = xx, xy, xz, alpha; `t2` = yy, yz, zz, and 1 for a splat trained
+/// antialiased (0 classic).
 #[derive(Default)]
 pub struct SplatTexels {
     pub t0: Vec<[f32; 4]>,
@@ -283,6 +297,12 @@ impl SplatTexels {
         self.t1.push([v[0], v[1], v[2], a as f32 / 255.0]);
         self.t2.push([v[3], v[4], v[5], 0.0]);
     }
+    /// Mark every splat as trained antialiased.
+    pub fn set_antialiased(&mut self) {
+        for t in &mut self.t2 {
+            t[3] = 1.0;
+        }
+    }
     pub fn append(&mut self, mut other: SplatTexels) {
         self.t0.append(&mut other.t0);
         self.t1.append(&mut other.t1);
@@ -293,8 +313,9 @@ impl SplatTexels {
 /// Decode an SPZ blob (Niantic's compressed splats, gzipped), as
 /// `KHR_gaussian_splatting_compression_spz` embeds it, into the file's own
 /// frame — the glTF accessor space, with no axis change. Versions 2 and 3;
-/// the spherical-harmonic bands are skipped like the PLY's.
-pub fn decode_spz(gz: &[u8]) -> Result<Vec<SplatRow>, String> {
+/// the spherical-harmonic bands are skipped like the PLY's. Also whether the
+/// splats were trained antialiased (the header's flag 0x1).
+pub fn decode_spz(gz: &[u8]) -> Result<(Vec<SplatRow>, bool), String> {
     let mut raw = Vec::new();
     flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).map_err(|e| format!("SPZ: {e}"))?;
     if raw.len() < 16 || raw[0..4] != 0x5053_474e_u32.to_le_bytes() {
@@ -302,7 +323,7 @@ pub fn decode_spz(gz: &[u8]) -> Result<Vec<SplatRow>, String> {
     }
     let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
     let n = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
-    let (sh_degree, frac) = (raw[12], raw[13]);
+    let (sh_degree, frac, antialiased) = (raw[12], raw[13], raw[14] & 1 != 0);
     if !(2..=3).contains(&version) {
         return Err(format!("SPZ version {version} is not supported (2 and 3 are)"));
     }
@@ -373,13 +394,14 @@ pub fn decode_spz(gz: &[u8]) -> Result<Vec<SplatRow>, String> {
             Some((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], a]))
         })
         .collect();
-    Ok(rows)
+    Ok((rows, antialiased))
 }
 
 pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
     let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut r = BufReader::with_capacity(1 << 22, f);
-    let elements = read_header(&mut r)?;
+    let (elements, comments) = read_header(&mut r)?;
+    let antialiased = comments.iter().any(|c| c == "SplatRenderMode: mip");
     if elements.iter().any(|e| e.name == "chunk") {
         return Err("compressed PLY (SuperSplat) is not supported yet — export an uncompressed PLY".into());
     }
@@ -461,7 +483,7 @@ pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
     if local.is_empty() {
         return Err("the PLY has no visible splats".into());
     }
-    Ok(SplatFile { path: path.to_path_buf(), local, cov, rgba, dropped, georef: Georef::find(path) })
+    Ok(SplatFile { path: path.to_path_buf(), local, cov, rgba, dropped, georef: Georef::find(path), antialiased })
 }
 
 impl SplatFile {
@@ -567,11 +589,16 @@ fn upload_texels(ctx: &mut dyn RenderingBackend, tex: TextureId, start: usize, d
 ///
 /// Under an orthographic camera the screen-space Gaussian the shader draws is
 /// exactly the 3D one's minimum Mahalanobis distance along the ray, so this
-/// is what was drawn, cut-offs included. The shader's 0.3 px² blur is added
-/// as 0.3 mpp² to the 3D covariance: an isotropic term projects onto the
-/// screen unchanged. `crop` is the box centres must lie in, when one applies.
+/// is what was drawn, cut-offs included. The shader's blur (0.3 px², 0.1 for
+/// antialiased splats) is added as 0.3 (0.1) mpp² to the 3D covariance: an
+/// isotropic term projects onto the screen unchanged. An antialiased splat's
+/// opacity is scaled as the shader scales it, by the ratio of the determinants
+/// of its screen covariance without and with the blur. `crop` is the box
+/// centres must lie in, when one applies.
 pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip, crop: Option<(Vec3, Vec3)>, out: &mut Vec<(f32, f32)>) {
-    let blur = 0.3 * mpp * mpp;
+    // The screen's axes, for the screen covariance of antialiased splats.
+    let u = d.any_orthonormal_vector();
+    let v = d.cross(u);
     let found: Vec<(f32, f32)> = (0..tex.len())
         .into_par_iter()
         .filter_map(|i| {
@@ -584,7 +611,17 @@ pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, z_clip: ZCl
             // cancel away the centimetres a few hundred metres out in f32.
             let tc = (mu - o).dot(d);
             let q = o + d * tc - mu;
-            let ([xx, xy, xz, alpha], [yy, yz, zz, _]) = (tex.t1[i], tex.t2[i]);
+            let ([xx, xy, xz, alpha], [yy, yz, zz, aa]) = (tex.t1[i], tex.t2[i]);
+            let aa = aa > 0.5;
+            let blur = if aa { 0.1 } else { 0.3 } * mpp * mpp;
+            let alpha = if aa {
+                let s = Mat3::from_cols(Vec3::new(xx, xy, xz), Vec3::new(xy, yy, yz), Vec3::new(xz, yz, zz));
+                let (su, sv) = (s * u, s * v);
+                let (a, b, c) = (u.dot(su), u.dot(sv), v.dot(sv));
+                alpha * ((a * c - b * b).max(0.0) / ((a + blur) * (c + blur) - b * b)).sqrt()
+            } else {
+                alpha
+            };
             let (xx, yy, zz) = (xx + blur, yy + blur, zz + blur);
             // Beyond three sigma of the widest axis, nothing is drawn.
             if q.length_squared() > 9.0 * (xx + yy + zz) {
@@ -923,6 +960,8 @@ pub struct SplatCloud {
     pub count: usize,
     pub dropped: usize,
     pub georef: Georef,
+    /// Trained antialiased, and drawn so.
+    pub antialiased: bool,
     /// Hide splats centred outside the scene's box; see `crop_box`.
     pub crop: bool,
     world_lo: DVec3,
@@ -977,6 +1016,9 @@ impl SplatCloud {
         for ((c, v), col) in centers.iter().zip(&file.cov).zip(&file.rgba) {
             texels.push(*c, [v[0] * sxx, v[1] * sxx, v[2] * sxz, v[3] * sxx, v[4] * sxz, v[5]], *col);
         }
+        if file.antialiased {
+            texels.set_antialiased();
+        }
         let textures = [&texels.t0, &texels.t1, &texels.t2].map(|t| {
             let tex = float_texture(ctx, TEX_W, tex_h);
             upload_texels(ctx, tex, 0, t);
@@ -1027,6 +1069,7 @@ impl SplatCloud {
             count: n,
             dropped: file.dropped,
             georef: file.georef,
+            antialiased: file.antialiased,
             crop: true,
             world_lo,
             world_hi,
@@ -1209,10 +1252,17 @@ mod splat_shader {
                                 t1.z, t2.y, t2.z);
             highp vec3 sy = S * jy;
             // 0.3 px^2: the low-pass every 3DGS renderer adds, so a splat
-            // never falls between pixels.
-            highp float a = dot(jx, S * jx) + 0.3;
+            // never falls between pixels. Splats trained antialiased (t2.w 1)
+            // get 0.1 px^2 and their opacity scaled by how much it widened
+            // them (Mip-Splatting's 2-D filter), as Brush's mip draws them.
+            bool aa = t2.w > 0.5;
+            highp float blur = aa ? 0.1 : 0.3;
+            highp float a0 = dot(jx, S * jx);
             highp float b = dot(jx, sy);
-            highp float d = dot(jy, sy) + 0.3;
+            highp float d0 = dot(jy, sy);
+            highp float a = a0 + blur;
+            highp float d = d0 + blur;
+            highp float comp = aa ? sqrt(max(a0 * d0 - b * b, 0.0) / (a * d - b * b)) : 1.0;
             highp float mid = 0.5 * (a + d);
             highp float rad = length(vec2(0.5 * (a - d), b));
             highp float l1 = mid + rad;
@@ -1241,7 +1291,7 @@ mod splat_shader {
             highp float cr = floor(p / 65536.0);
             highp float cg = floor((p - cr * 65536.0) / 256.0);
             highp float cb = p - cr * 65536.0 - cg * 256.0;
-            v_color = vec4(cr / 255.0, cg / 255.0, cb / 255.0, t1.w);
+            v_color = vec4(cr / 255.0, cg / 255.0, cb / 255.0, t1.w * comp);
         }"#;
 
     pub const FRAGMENT: &str = r#"#version 100
@@ -1291,8 +1341,12 @@ pub(crate) mod tests {
     use super::*;
 
     fn write_ply(path: &Path, rows: &[[f32; 14]]) {
+        write_ply_commented(path, rows, "test");
+    }
+
+    fn write_ply_commented(path: &Path, rows: &[[f32; 14]], comment: &str) {
         let names = ["x", "y", "z", "scale_0", "scale_1", "scale_2", "opacity", "rot_0", "rot_1", "rot_2", "rot_3", "f_dc_0", "f_dc_1", "f_dc_2"];
-        let mut h = format!("ply\nformat binary_little_endian 1.0\ncomment test\nelement vertex {}\n", rows.len());
+        let mut h = format!("ply\nformat binary_little_endian 1.0\ncomment {comment}\nelement vertex {}\n", rows.len());
         for n in names {
             h += &format!("property float {n}\n");
         }
@@ -1336,6 +1390,18 @@ pub(crate) mod tests {
         assert_eq!(f.rgba[0][0], 128); // 0.5 + C0·0
         assert_eq!(f.rgba[0][2], 0); // clamped
         assert_eq!(f.georef, Georef::IDENTITY);
+        assert!(!f.antialiased);
+    }
+
+    #[test]
+    fn brush_mip_plys_are_antialiased() {
+        let d = scratch("mip");
+        let p = d.join("s.ply");
+        let row = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        write_ply_commented(&p, &[row], "SplatRenderMode: mip");
+        assert!(read_ply(&p).unwrap().antialiased);
+        write_ply_commented(&p, &[row], "SplatRenderMode: default");
+        assert!(!read_ply(&p).unwrap().antialiased);
     }
 
     #[test]
@@ -1399,6 +1465,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn antialiased_splats_keep_what_they_cover() {
+        // σ 0.1 m at 1 m a pixel: 0.01 px² on screen. Classic, the blur makes
+        // it 0.31 px² at full opacity; antialiased 0.11 px² at √(0.01² /
+        // 0.11²) of it, as the shader draws it.
+        let o = Vec3::new(0.0, 0.0, 10.0);
+        let mut c = Vec::new();
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), o, DOWN, 1.0, ZClip::OPEN, None, &mut c);
+        assert!((c[0].1 - 1.0).abs() < 1e-6, "{c:?}");
+        let mut t = one([0.0, 0.0, 0.0], ROUND, 255);
+        t.set_antialiased();
+        let mut c = Vec::new();
+        ray_candidates(&t, o, DOWN, 1.0, ZClip::OPEN, None, &mut c);
+        assert!((c[0].1 - 0.01 / 0.11).abs() < 1e-5 && (c[0].0 - 10.0).abs() < 1e-5, "{c:?}");
+        // Many pixels wide, it hardly changes; seen from the side the same.
+        let mut c = Vec::new();
+        ray_candidates(&t, o, DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        assert!(c[0].1 > 0.999, "{c:?}");
+        let flat = [0.01, 0.0, 0.0, 0.01, 0.0, 0.0001];
+        let mut t = one([0.0, 0.0, 0.0], flat, 255);
+        t.set_antialiased();
+        let mut c = Vec::new();
+        ray_candidates(&t, Vec3::new(-10.0, 0.0, 0.0), Vec3::X, 0.1, ZClip::OPEN, None, &mut c);
+        // Screen variances 0.01 / 0.01 = 1 px² and 0.0001 / 0.01 = 0.01 px².
+        let want = (1.0f32 * 0.01 / (1.1 * 0.11)).sqrt();
+        assert!((c[0].1 - want).abs() < 1e-4, "{c:?} {want}");
+    }
+
+    #[test]
     fn the_surface_is_where_the_splats_reach_half_opacity() {
         let mut t = one([0.0, 0.0, 0.0], ROUND, 102);
         t.append(one([0.0, 0.0, -1.0], ROUND, 102));
@@ -1438,16 +1532,24 @@ pub(crate) mod tests {
         assert_eq!(sort_order(&c, [0.0, 0.0, 1.0]), vec![0.0, 2.0, 1.0]);
     }
 
-    /// An SPZ stream, gzipped, for splats given as (fixed-point position,
-    /// alpha, colour, log-scale and rotation bytes).
-    pub(crate) fn spz(version: u32, rows: &[([i32; 3], u8, [u8; 3], [u8; 3], Vec<u8>)]) -> Vec<u8> {
+    /// A splat as (fixed-point position, alpha, colour, log-scale and
+    /// rotation bytes).
+    pub(crate) type SpzRow = ([i32; 3], u8, [u8; 3], [u8; 3], Vec<u8>);
+
+    /// An SPZ stream, gzipped, for splats given as [`SpzRow`]s.
+    pub(crate) fn spz(version: u32, rows: &[SpzRow]) -> Vec<u8> {
+        spz_flagged(version, 0, rows)
+    }
+
+    /// The same with the header's flags byte set (0x1: antialiased).
+    pub(crate) fn spz_flagged(version: u32, flags: u8, rows: &[SpzRow]) -> Vec<u8> {
         use std::io::Write;
         let n = rows.len();
         let mut raw = Vec::new();
         raw.extend_from_slice(&0x5053_474e_u32.to_le_bytes());
         raw.extend_from_slice(&version.to_le_bytes());
         raw.extend_from_slice(&(n as u32).to_le_bytes());
-        raw.extend_from_slice(&[0, 12, 0, 0]);
+        raw.extend_from_slice(&[0, 12, flags, 0]);
         for r in rows {
             for v in r.0 {
                 raw.extend_from_slice(&v.to_le_bytes()[..3]);
@@ -1474,7 +1576,9 @@ pub(crate) mod tests {
             ([0, 0, 0], 128, [128, 128, 128], [160, 144, 144], quarter),
             ([0, 0, 0], 0, [128, 128, 128], [160, 160, 160], ident),
         ];
-        let out = decode_spz(&spz(3, &rows)).unwrap();
+        let (out, antialiased) = decode_spz(&spz(3, &rows)).unwrap();
+        assert!(!antialiased);
+        assert!(decode_spz(&spz_flagged(3, 1, &rows)).unwrap().1);
         assert_eq!(out.len(), 2, "the transparent one is dropped");
         let (p, c, col) = out[0];
         assert_eq!(p, [1.0, -2.0, 0.5]);
@@ -1489,7 +1593,7 @@ pub(crate) mod tests {
     #[test]
     fn spz_v2_rotations_are_xyz_with_w_derived() {
         let rows = vec![([0, 0, 0], 255, [128; 3], [160, 144, 144], vec![128, 128, 128])];
-        let out = decode_spz(&spz(2, &rows)).unwrap();
+        let (out, _) = decode_spz(&spz(2, &rows)).unwrap();
         let c = out[0].1;
         assert!((c[0] - 1.0).abs() < 1e-3 && (c[3] - (-2.0f32).exp()).abs() < 1e-3, "{c:?}");
         let e = decode_spz(&spz(4, &rows)).err().unwrap();
