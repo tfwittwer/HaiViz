@@ -22,7 +22,7 @@
 //!
 //! Every query takes a `filter: impl Fn(u32) -> bool` over the point index.
 //! The filter runs *inside* the grid walk rather than on the result, so a
-//! `ZClip` or a hidden-class test prunes candidates before they can win a
+//! `ClipBox` or a hidden-class test prunes candidates before they can win a
 //! nearest-point contest — otherwise a query would return a point the operator
 //! cannot see, or return nothing at all because the one hidden point was
 //! closest. Callers that want no filtering pass [`NO_FILTER`].
@@ -792,7 +792,7 @@ mod tests {
         let pts = synthetic(5_000, 30.0);
         let g = SpatialGrid::build(&pts);
         let mut out = Vec::new();
-        // Keep only points above 10 m — the same shape as a ZClip.
+        // Keep only points above 10 m — the same shape as a ClipBox.
         g.points_in_radius(&pts, 15.0, 15.0, 5.0, |i| pts[i as usize][2] > 10.0, &mut out);
         assert!(!out.is_empty());
         assert!(out.iter().all(|&i| pts[i as usize][2] > 10.0));

@@ -530,7 +530,7 @@ pub fn draw_snap_marker(dig: &Digitise, origin: [f64; 3]) {
 // `polylines::nearest_in_section`.
 //
 // The snap queries run over the section's own points, which are exactly the
-// ones on screen: the height band and hidden classes were already applied when
+// ones on screen: the clip box and hidden classes were already applied when
 // the section was cut.
 
 /// A vertex on the section plane, in world coordinates, from a section-space

@@ -26,7 +26,7 @@
 //! not a nicety: without seeing what the tracer sees, tuning the weights is
 //! guesswork.
 //!
-//! Hidden classes and the height band are applied before a point reaches the
+//! Hidden classes and the clip box are applied before a point reaches the
 //! raster, so class visibility steers the tracer exactly as it steers a snap —
 //! hide vegetation, and a kerb is no longer drowned out by the hedge behind it.
 //!
@@ -579,7 +579,7 @@ pub struct Trace {
     /// Viewer origin the raster was built in.
     pub view_origin: [f64; 3],
     /// A signature of the data the window was built over: how many points the
-    /// backends held around it, folded together with the height band and the
+    /// backends held around it, folded together with the clip box and the
     /// visible classes. When it changes — COPC nodes arriving, a class hidden
     /// to steer the tracer — the raster is stale.
     pub data_sig: usize,

@@ -397,6 +397,7 @@ mod tests {
             (b.max.x, y_mid),
             (b.max.y - b.min.y) + 1.0,
             vec![(a0, z_lo), (a1, z_lo), (a1, z_hi), (a0, z_hi)],
+            None,
             target,
             from.into(),
         )

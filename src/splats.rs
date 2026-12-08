@@ -49,7 +49,7 @@ use glam::{DVec3, Mat3, Quat, Vec3};
 use miniquad::*;
 use rayon::prelude::*;
 
-use crate::raw_miniquad::ZClip;
+use crate::raw_miniquad::ClipBox;
 
 /// Width of the data textures. A power of two, so the index → texel
 /// arithmetic in the shader is exact in `float`.
@@ -595,7 +595,7 @@ fn upload_texels(ctx: &mut dyn RenderingBackend, tex: TextureId, start: usize, d
 /// opacity is scaled as the shader scales it, by the ratio of the determinants
 /// of its screen covariance without and with the blur. `crop` is the box
 /// centres must lie in, when one applies.
-pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip, crop: Option<(Vec3, Vec3)>, out: &mut Vec<(f32, f32)>) {
+pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, clip: ClipBox, crop: Option<(Vec3, Vec3)>, out: &mut Vec<(f32, f32)>) {
     // The screen's axes, for the screen covariance of antialiased splats.
     let u = d.any_orthonormal_vector();
     let v = d.cross(u);
@@ -604,7 +604,7 @@ pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, z_clip: ZCl
         .filter_map(|i| {
             let [cx, cy, cz, _] = tex.t0[i];
             let mu = Vec3::new(cx, cy, cz);
-            if !z_clip.contains(mu.z) || crop.is_some_and(|(lo, hi)| mu.cmplt(lo).any() || mu.cmpgt(hi).any()) {
+            if !clip.contains(mu.to_array()) || crop.is_some_and(|(lo, hi)| mu.cmplt(lo).any() || mu.cmpgt(hi).any()) {
                 return None;
             }
             // From the ray's closest point to the centre: |p|² − (p·d)² would
@@ -916,7 +916,7 @@ impl SplatAtlas {
         }
     }
 
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), z_clip: ZClip) {
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox) {
         let (Some(textures), Some((order, _))) = (self.textures, self.order) else { return };
         if self.shown_count == 0 {
             return;
@@ -927,8 +927,7 @@ impl SplatAtlas {
             mvp: *view_proj,
             viewport: [viewport.0, viewport.1],
             tex_size: [TEX_W as f32, self.rows as f32],
-            z_clip_min: z_clip.min,
-            z_clip_max: z_clip.max,
+            clip: clip.uniforms(),
             crop_lo: [-1.0e9; 3],
             crop_hi: [1.0e9; 3],
         }));
@@ -1091,13 +1090,13 @@ impl SplatCloud {
 
 
     /// Point Info: how far along the viewer-space ray `o + t d` these splats
-    /// reach half opacity, as drawn (crop, height band); see [`median_depth`].
-    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip) -> Option<f32> {
+    /// reach half opacity, as drawn (crop, clip box); see [`median_depth`].
+    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, clip: ClipBox) -> Option<f32> {
         if !self.visible {
             return None;
         }
         let mut cands = Vec::new();
-        ray_candidates(&self.texels, o, d, mpp, z_clip, self.crop.then_some((self.crop_lo, self.crop_hi)), &mut cands);
+        ray_candidates(&self.texels, o, d, mpp, clip, self.crop.then_some((self.crop_lo, self.crop_hi)), &mut cands);
         median_depth(&mut cands)
     }
 
@@ -1134,7 +1133,7 @@ impl SplatCloud {
     }
 
     /// `viewport` is the view's size in physical pixels.
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), z_clip: ZClip) {
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox) {
         if !self.visible {
             return;
         }
@@ -1148,8 +1147,7 @@ impl SplatCloud {
             mvp: *view_proj,
             viewport: [viewport.0, viewport.1],
             tex_size: [TEX_W as f32, self.tex_h as f32],
-            z_clip_min: z_clip.min,
-            z_clip_max: z_clip.max,
+            clip: clip.uniforms(),
             crop_lo: if self.crop { self.crop_lo.to_array() } else { [-1.0e9; 3] },
             crop_hi: if self.crop { self.crop_hi.to_array() } else { [1.0e9; 3] },
         }));
@@ -1209,7 +1207,7 @@ fn splat_pipeline(ctx: &mut dyn RenderingBackend) -> Pipeline {
 mod splat_shader {
     use miniquad::*;
 
-    pub const VERTEX: &str = r#"#version 100
+    pub const VERTEX: &str = concat!("#version 100\n", crate::clip_glsl!(), r#"
         attribute vec2 corner;
         attribute float splat_idx;
 
@@ -1219,8 +1217,6 @@ mod splat_shader {
         uniform mat4 mvp;
         uniform vec2 viewport;
         uniform vec2 tex_size;
-        uniform float z_clip_min;
-        uniform float z_clip_max;
         uniform vec3 crop_lo;
         uniform vec3 crop_hi;
 
@@ -1234,7 +1230,7 @@ mod splat_shader {
             highp float col = splat_idx - row * tex_size.x;
             highp vec2 uv = vec2((col + 0.5) / tex_size.x, (row + 0.5) / tex_size.y);
             highp vec4 t0 = texture2D(tex_center, uv);
-            if (t0.z < z_clip_min || t0.z > z_clip_max
+            if (outside_clip(t0.xyz)
                 || any(lessThan(t0.xyz, crop_lo)) || any(greaterThan(t0.xyz, crop_hi))) {
                 gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                 return;
@@ -1292,7 +1288,7 @@ mod splat_shader {
             highp float cg = floor((p - cr * 65536.0) / 256.0);
             highp float cb = p - cr * 65536.0 - cg * 256.0;
             v_color = vec4(cr / 255.0, cg / 255.0, cb / 255.0, t1.w * comp);
-        }"#;
+        }"#);
 
     pub const FRAGMENT: &str = r#"#version 100
         precision mediump float;
@@ -1311,15 +1307,17 @@ mod splat_shader {
         ShaderMeta {
             images: vec!["tex_center".to_string(), "tex_cov_a".to_string(), "tex_cov_b".to_string()],
             uniforms: UniformBlockLayout {
-                uniforms: vec![
+                uniforms: [
                     UniformDesc::new("mvp", UniformType::Mat4),
                     UniformDesc::new("viewport", UniformType::Float2),
                     UniformDesc::new("tex_size", UniformType::Float2),
-                    UniformDesc::new("z_clip_min", UniformType::Float1),
-                    UniformDesc::new("z_clip_max", UniformType::Float1),
-                    UniformDesc::new("crop_lo", UniformType::Float3),
-                    UniformDesc::new("crop_hi", UniformType::Float3),
-                ],
+                ].into_iter()
+                    .chain(crate::raw_miniquad::clip_uniform_descs())
+                    .chain([
+                        UniformDesc::new("crop_lo", UniformType::Float3),
+                        UniformDesc::new("crop_hi", UniformType::Float3),
+                    ])
+                    .collect(),
             },
         }
     }
@@ -1329,8 +1327,7 @@ mod splat_shader {
         pub mvp: glam::Mat4,
         pub viewport: [f32; 2],
         pub tex_size: [f32; 2],
-        pub z_clip_min: f32,
-        pub z_clip_max: f32,
+        pub clip: crate::raw_miniquad::ClipUniforms,
         pub crop_lo: [f32; 3],
         pub crop_hi: [f32; 3],
     }
@@ -1445,22 +1442,22 @@ pub(crate) mod tests {
     #[test]
     fn a_ray_meets_opaque_splats_at_their_centre_and_faint_ones_not_at_all() {
         let mut c = Vec::new();
-        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ClipBox::OPEN, None, &mut c);
         assert_eq!(c.len(), 1);
         assert!((c[0].0 - 10.0).abs() < 1e-5 && c[0].1 > 0.99, "{c:?}");
         assert!((median_depth(&mut c).unwrap() - 10.0).abs() < 1e-5);
         // One sigma off the axis: dimmer by exp(-1/2), same depth.
         let mut c = Vec::new();
-        ray_candidates(&one([0.1, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one([0.1, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ClipBox::OPEN, None, &mut c);
         assert!((c[0].1 - (-0.5f32).exp()).abs() < 1e-3, "{c:?}");
         // Beyond three sigma nothing is drawn, so nothing is met.
         let mut c = Vec::new();
-        ray_candidates(&one([0.35, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one([0.35, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ClipBox::OPEN, None, &mut c);
         assert!(c.is_empty());
         // Cut by the height band, or cropped.
-        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip { min: 1.0, max: 2.0 }, None, &mut c);
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ClipBox::band(1.0, 2.0), None, &mut c);
         let crop = Some((Vec3::splat(1.0), Vec3::splat(2.0)));
-        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ZClip::OPEN, crop, &mut c);
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), Vec3::new(0.0, 0.0, 10.0), DOWN, 0.001, ClipBox::OPEN, crop, &mut c);
         assert!(c.is_empty());
     }
 
@@ -1471,22 +1468,22 @@ pub(crate) mod tests {
         // 0.11²) of it, as the shader draws it.
         let o = Vec3::new(0.0, 0.0, 10.0);
         let mut c = Vec::new();
-        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), o, DOWN, 1.0, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 255), o, DOWN, 1.0, ClipBox::OPEN, None, &mut c);
         assert!((c[0].1 - 1.0).abs() < 1e-6, "{c:?}");
         let mut t = one([0.0, 0.0, 0.0], ROUND, 255);
         t.set_antialiased();
         let mut c = Vec::new();
-        ray_candidates(&t, o, DOWN, 1.0, ZClip::OPEN, None, &mut c);
+        ray_candidates(&t, o, DOWN, 1.0, ClipBox::OPEN, None, &mut c);
         assert!((c[0].1 - 0.01 / 0.11).abs() < 1e-5 && (c[0].0 - 10.0).abs() < 1e-5, "{c:?}");
         // Many pixels wide, it hardly changes; seen from the side the same.
         let mut c = Vec::new();
-        ray_candidates(&t, o, DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&t, o, DOWN, 0.001, ClipBox::OPEN, None, &mut c);
         assert!(c[0].1 > 0.999, "{c:?}");
         let flat = [0.01, 0.0, 0.0, 0.01, 0.0, 0.0001];
         let mut t = one([0.0, 0.0, 0.0], flat, 255);
         t.set_antialiased();
         let mut c = Vec::new();
-        ray_candidates(&t, Vec3::new(-10.0, 0.0, 0.0), Vec3::X, 0.1, ZClip::OPEN, None, &mut c);
+        ray_candidates(&t, Vec3::new(-10.0, 0.0, 0.0), Vec3::X, 0.1, ClipBox::OPEN, None, &mut c);
         // Screen variances 0.01 / 0.01 = 1 px² and 0.0001 / 0.01 = 0.01 px².
         let want = (1.0f32 * 0.01 / (1.1 * 0.11)).sqrt();
         assert!((c[0].1 - want).abs() < 1e-4, "{c:?} {want}");
@@ -1498,11 +1495,11 @@ pub(crate) mod tests {
         t.append(one([0.0, 0.0, -1.0], ROUND, 102));
         let o = Vec3::new(0.0, 0.0, 10.0);
         let mut c = Vec::new();
-        ray_candidates(&t, o, DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&t, o, DOWN, 0.001, ClipBox::OPEN, None, &mut c);
         // 0.4 lets 0.6 through, the second 0.36: half is passed at the second.
         assert!((median_depth(&mut c).unwrap() - 11.0).abs() < 1e-4);
         let mut c = Vec::new();
-        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 102), o, DOWN, 0.001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one([0.0, 0.0, 0.0], ROUND, 102), o, DOWN, 0.001, ClipBox::OPEN, None, &mut c);
         assert_eq!(median_depth(&mut c), None);
     }
 
@@ -1513,13 +1510,13 @@ pub(crate) mod tests {
         let (thin, s) = (1.0e-6f32, 0.5f32);
         let cov = [s + s * thin, 0.0, s - s * thin, 1.0, 0.0, s + s * thin];
         let mut c = Vec::new();
-        ray_candidates(&one([0.0, 0.0, 0.0], cov, 255), Vec3::new(0.3, 0.0, 10.0), DOWN, 0.0001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one([0.0, 0.0, 0.0], cov, 255), Vec3::new(0.3, 0.0, 10.0), DOWN, 0.0001, ClipBox::OPEN, None, &mut c);
         let t = median_depth(&mut c).unwrap();
         assert!((t - 9.7).abs() < 1e-3, "{t}");
         // Centred far down the ray from where it starts, in f32.
         let far = Vec3::new(400.0, 300.0, 0.0);
         let mut c = Vec::new();
-        ray_candidates(&one(far.to_array(), cov, 255), far + Vec3::new(0.3, 0.0, 10.0), DOWN, 0.0001, ZClip::OPEN, None, &mut c);
+        ray_candidates(&one(far.to_array(), cov, 255), far + Vec3::new(0.3, 0.0, 10.0), DOWN, 0.0001, ClipBox::OPEN, None, &mut c);
         let t = median_depth(&mut c).unwrap();
         assert!((t - 9.7).abs() < 2e-3, "{t}");
     }

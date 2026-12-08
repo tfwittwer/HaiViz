@@ -7,7 +7,7 @@ use crate::glam::vec3;
 
 use macroquad::prelude::*;
 
-use crate::raw_miniquad::{ClassDefs, ClassVis, CopcStage, EdlRenderer, HeatmapRenderer, SectionData, Stage, TileStageManager, build_section_from_raw_stages, build_section_from_stages, classification_color, default_class_label, load_class_defs, load_class_defs_from, make_section_data, save_class_defs_to, scan_dir_for_copc, DEFAULT_CLASS_FILE};
+use crate::raw_miniquad::{ClassDefs, ClassVis, ClipBox, CopcStage, EdlRenderer, HeatmapRenderer, SectionData, Stage, TileStageManager, build_section_from_raw_stages, build_section_from_stages, classification_color, default_class_label, load_class_defs, load_class_defs_from, make_section_data, save_class_defs_to, scan_dir_for_copc, DEFAULT_CLASS_FILE};
 use crate::classify::{ClassMask, effective_class};
 use las::Point as LasPoint;
 use crate::extra_bytes::{ExtraColor, ExtraFields, Ramp};
@@ -315,6 +315,9 @@ enum AppMode {
     EditLines,
     /// Digitising in the section view, in (along, height).
     SectionDigitise,
+    /// Drawing the clip box in the 3D view: two clicks for one side, a third
+    /// for the width.
+    ClipBoxDraw,
 }
 
 /// Where to land once a force-loaded section corridor has streamed in.
@@ -378,6 +381,163 @@ impl LassoKind {
             LassoKind::Inside => "Inside lasso",
         }
     }
+}
+
+/// The plan half of the clip box, as the panel edits it: a rectangle in
+/// viewer space, turned about z. The height filter is the other half; the
+/// two become one [`ClipBox`] once a frame, in [`current_clip`].
+#[derive(Clone, Copy, PartialEq, Default)]
+struct PlanBox {
+    enabled: bool,
+    center: [f32; 2],
+    /// Heading of the length, degrees anticlockwise from east.
+    angle_deg: f32,
+    length: f32,
+    width: f32,
+}
+
+/// Smallest side a drawn box may have, in metres. A click that lands on the
+/// previous one is a slip, not a request for a box that shows nothing.
+const MIN_BOX_SIDE: f32 = 0.05;
+
+impl PlanBox {
+    /// Never drawn or set from anything: switching it on has to give it a
+    /// place first.
+    fn is_unset(&self) -> bool {
+        self.length <= 0.0 || self.width <= 0.0
+    }
+
+    /// Square to the screen, over the middle of the view, half its height
+    /// across — where a box switched on before one was drawn lands.
+    fn around_view(pivot: Vec3, right: Vec3, ortho_scale: f32) -> PlanBox {
+        let angle_deg = if right.x.abs() + right.y.abs() > 1e-6 { right.y.atan2(right.x).to_degrees() } else { 0.0 };
+        PlanBox { enabled: true, center: [pivot.x, pivot.y], angle_deg, length: ortho_scale, width: ortho_scale }
+    }
+
+    /// The box drawn by three clicks: `a` and `b` are the ends of one side,
+    /// `c` any point on the opposite side. The width is measured square to
+    /// `a`–`b`, so `c` need not be a corner.
+    fn from_clicks(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Option<PlanBox> {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < MIN_BOX_SIDE { return None; }
+        let n = (-dy / length, dx / length);
+        let w = (c.0 - a.0) * n.0 + (c.1 - a.1) * n.1;
+        if w.abs() < MIN_BOX_SIDE { return None; }
+        Some(PlanBox {
+            enabled: true,
+            center: [(a.0 + b.0) * 0.5 + n.0 * w * 0.5, (a.1 + b.1) * 0.5 + n.1 * w * 0.5],
+            angle_deg: dy.atan2(dx).to_degrees(),
+            length,
+            width: w.abs(),
+        })
+    }
+
+    /// The box a cross-section corridor occupies.
+    fn from_corridor(start: (f32, f32), end: (f32, f32), depth: f32) -> Option<PlanBox> {
+        let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < MIN_BOX_SIDE { return None; }
+        Some(PlanBox {
+            enabled: true,
+            center: [(start.0 + end.0) * 0.5, (start.1 + end.1) * 0.5],
+            angle_deg: dy.atan2(dx).to_degrees(),
+            length,
+            width: 2.0 * depth,
+        })
+    }
+
+    /// Switch on, giving a box that was never set the view's.
+    fn enable(&mut self, view_box: PlanBox) {
+        if self.is_unset() { *self = view_box; }
+        self.enabled = true;
+    }
+
+    /// The rectangle an op records: absolute world XY, or `None` with the
+    /// box off.
+    fn world_rect(&self, data_offset: [f64; 3]) -> Option<crate::classify::PlanRect> {
+        (self.enabled && !self.is_unset()).then(|| crate::classify::PlanRect {
+            center: (self.center[0] as f64 + data_offset[0], self.center[1] as f64 + data_offset[1]),
+            angle_deg: self.angle_deg as f64,
+            half: (self.length as f64 * 0.5, self.width as f64 * 0.5),
+        })
+    }
+}
+
+/// The clip box in force: the height filter's band, if on, cut in plan by
+/// the box, if on.
+fn current_clip(band: Option<(f32, f32)>, plan: &PlanBox) -> ClipBox {
+    let clip = match band {
+        Some((lo, hi)) => ClipBox::band(lo, hi),
+        None => ClipBox::OPEN,
+    };
+    if plan.enabled && !plan.is_unset() {
+        clip.with_plan(plan.center, plan.angle_deg.to_radians(), [plan.length * 0.5, plan.width * 0.5])
+    } else {
+        clip
+    }
+}
+
+/// How far along a section, from its start, the clip box lets the slice
+/// reach: the along-extent of the corridor's footprint cut by the box. `None`
+/// when no part of the corridor is inside. Viewer-space plan coordinates.
+fn slice_in_box(clip: &ClipBox, start: (f32, f32), end: (f32, f32), depth: f32) -> Option<(f32, f32)> {
+    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-6 { return None; }
+    let (ux, uy) = (dx / len, dy / len);
+    let (nx, ny) = (-uy * depth, ux * depth);
+    let corridor = [
+        [start.0 - nx, start.1 - ny], [end.0 - nx, end.1 - ny],
+        [end.0 + nx, end.1 + ny], [start.0 + nx, start.1 + ny],
+    ];
+    let cut = clip.clip_plan_polygon(&corridor);
+    if cut.is_empty() { return None; }
+    let along = cut.iter().map(|p| (p[0] - start.0) * ux + (p[1] - start.1) * uy);
+    let (lo, hi) = along.fold((f32::MAX, f32::MIN), |(lo, hi), a| (lo.min(a), hi.max(a)));
+    Some((lo.max(0.0), hi.min(len)))
+}
+
+/// The colour the clip box is outlined in, drawn and drawing.
+const CLIP_BOX_COLOR: Color = Color::new(0.25, 0.85, 1.0, 1.0);
+
+/// Wireframe of the clip box, or of the one being drawn, as 3D line segments
+/// in viewer space. `clicks` are the corners placed so far by the draw tool and
+/// `cursor` where the next would go; with no clicks the box in force is
+/// outlined, if it restricts anything in plan. `z` is the height the box spans
+/// on screen: the band, or the data's.
+fn clip_box_lines(
+    clip: &ClipBox,
+    drawing: bool,
+    clicks: &[(f32, f32)],
+    cursor: Option<(f32, f32)>,
+    z: (f32, f32),
+) -> Vec<(Vec3, Vec3)> {
+    let corners = if drawing {
+        match (clicks, cursor) {
+            ([a], Some(c)) => {
+                let mid = (z.0 + z.1) * 0.5;
+                return vec![(vec3(a.0, a.1, mid), vec3(c.0, c.1, mid))];
+            }
+            ([a, b], Some(c)) => match PlanBox::from_clicks(*a, *b, c) {
+                Some(p) => current_clip(None, &p).corners(),
+                None => return vec![(vec3(a.0, a.1, z.0), vec3(b.0, b.1, z.0))],
+            },
+            _ => return Vec::new(),
+        }
+    } else if clip.has_plan() {
+        clip.corners()
+    } else {
+        return Vec::new();
+    };
+    let mut lines = Vec::with_capacity(12);
+    for i in 0..4 {
+        let (p, q) = (corners[i], corners[(i + 1) % 4]);
+        lines.push((vec3(p[0], p[1], z.0), vec3(q[0], q[1], z.0)));
+        lines.push((vec3(p[0], p[1], z.1), vec3(q[0], q[1], z.1)));
+        lines.push((vec3(p[0], p[1], z.0), vec3(p[0], p[1], z.1)));
+    }
+    lines
 }
 
 /*impl AppMode {
@@ -556,13 +716,13 @@ fn pick_layer_point(
     view: ViewRect,
     data_offset: [f64; 3],
     mpp_phys: f32,
-    z_clip: crate::raw_miniquad::ZClip,
+    clip: ClipBox,
 ) -> Option<(f64, LayerPoint)> {
     let (lo, hi) = layers.aabb_viewer(data_offset)?;
     let (lo, hi) = (lo.as_dvec3(), hi.as_dvec3());
     let (o, d) = cursor_ray_f64(view_proj, mx, my, view);
     let t0 = ((lo + hi) * 0.5 - o).dot(d) - (hi - lo).length() * 0.5 - 1.0;
-    let hit = layers.pick((o + d * t0).as_vec3(), d.as_vec3(), mpp_phys, z_clip)?;
+    let hit = layers.pick((o + d * t0).as_vec3(), d.as_vec3(), mpp_phys, clip)?;
     let t = t0 + hit.t as f64;
     let v = o + d * t;
     let world = [v.x + data_offset[0], v.y + data_offset[1], v.z + data_offset[2]];
@@ -892,7 +1052,7 @@ fn resolve_snap(
 /// Resolve the vertex under the cursor in the section view, at section-space
 /// `(along, height)`.
 ///
-/// Queries the section's own points, which were cut with the height band and
+/// Queries the section's own points, which were cut with the clip box and
 /// hidden classes already applied. The vertex lands on the section plane — see
 /// the note on the section view in `vectorise.rs` — except when tying into an
 /// existing line, which lands on that line.
@@ -1080,11 +1240,14 @@ fn edge_z_source(dig: &vectorise::Digitise) -> edge_follow::ZSource {
     }
 }
 
-/// A cheap fingerprint of the height band and the visible classes, folded into
+/// A cheap fingerprint of the clip box and the visible classes, folded into
 /// the edge-following data signature so that hiding a class to steer the
 /// tracer rebuilds its raster.
-fn filter_signature(z_clip: crate::raw_miniquad::ZClip, class_vis: ClassVis) -> usize {
-    let mut h = (z_clip.min.to_bits() as usize).wrapping_mul(0x9E37_79B9) ^ z_clip.max.to_bits() as usize;
+fn filter_signature(clip: ClipBox, class_vis: ClassVis) -> usize {
+    let mut h = 0usize;
+    for v in [clip.z_min, clip.z_max, clip.center[0], clip.center[1], clip.axis[0], clip.axis[1], clip.half[0], clip.half[1]] {
+        h = h.rotate_left(7).wrapping_mul(0x9E37_79B9) ^ v.to_bits() as usize;
+    }
     for id in 0..=255u8 {
         if class_vis.contains(id) { h = h.rotate_left(5) ^ (id as usize + 1); }
     }
@@ -1417,7 +1580,7 @@ fn draw_layers(
     right: Vec3,
     up: Vec3,
     view: ViewRect,
-    z_clip: crate::raw_miniquad::ZClip,
+    clip: ClipBox,
 ) {
     if *drawn || layers.is_empty() {
         return;
@@ -1425,10 +1588,10 @@ fn draw_layers(
     *drawn = true;
     let mut gl = unsafe { get_internal_gl() };
     gl.flush();
-    layers.draw(&mut *gl.quad_context, view_proj, front, right, up, view.gl(), z_clip);
+    layers.draw(&mut *gl.quad_context, view_proj, front, right, up, view.gl(), clip);
 }
 
-/// Measure markers and the cross-section corridor preview, in 3D.
+/// Measure markers, the cross-section corridor preview and the clip box, in 3D.
 ///
 /// Must be called *after* the point cloud has been composited, not before.
 /// With EDL on, the cloud renders to an offscreen texture and is then blitted
@@ -1447,7 +1610,11 @@ fn draw_3d_overlays(
     mid_z: f32,
     height_range: f32,
     ortho_scale: f32,
+    box_lines: &[(Vec3, Vec3)],
 ) {
+    for &(a, b) in box_lines {
+        draw_line_3d(a, b, CLIP_BOX_COLOR);
+    }
     let cross_size = ortho_scale * 0.015;
     if let Some(a) = measure_a {
         draw_line_3d(vec3(a.x - cross_size, a.y, a.z), vec3(a.x + cross_size, a.y, a.z), YELLOW);
@@ -1540,6 +1707,134 @@ fn z_clip_controls(
     changed
 }
 
+/// Range of the section depth — the corridor's half-width — in metres.
+const SECTION_DEPTH_MIN: f32 = 0.01;
+const SECTION_DEPTH_MAX: f32 = 500.0;
+
+/// The section depth as a slider and a number. The slider is logarithmic, for
+/// getting near quickly at any scale; the number drags by a fifth of a percent
+/// per pixel (a millimetre at half a metre), for the last bit, or is typed.
+/// Returns true if it changed.
+fn section_depth_control(ui: &mut egui_macroquad::egui::Ui, depth: &mut f32) -> bool {
+    use egui_macroquad::egui;
+    let before = *depth;
+    let mut v = *depth as f64;
+    let fine = (v * 0.002).max(0.0005);
+    ui.horizontal(|ui| {
+        ui.label("Section depth:");
+        ui.add(egui::Slider::new(&mut v, SECTION_DEPTH_MIN as f64..=SECTION_DEPTH_MAX as f64)
+            .logarithmic(true)
+            .max_decimals(3)
+            .drag_value_speed(fine)
+            .suffix(" m"))
+            .on_hover_text(
+                "Half-width of the corridor: points up to this far either side of the \
+                 section line are cut into the slice. Drag the slider, or drag or type the number.",
+            );
+    });
+    // Compared as stored, as the height filter's sliders are.
+    *depth = v as f32;
+    *depth != before
+}
+
+/// Where the clip box's draw tool is, for its controls.
+#[derive(Clone, Copy)]
+enum BoxDraw {
+    Idle,
+    /// Drawing, with this many corners placed.
+    Placed(usize),
+}
+
+/// What the clip box controls asked for, beyond editing the box.
+#[derive(Default)]
+struct ClipBoxUi {
+    /// The box was changed.
+    changed: bool,
+    /// The Draw button was pressed: start the draw tool, or leave it.
+    draw: bool,
+}
+
+/// The clip box's plan rectangle — the height filter above is its height.
+///
+/// Like the band, presented in absolute coordinates while the box itself
+/// stays in viewer space. `view_box` is where a box switched on before one
+/// was drawn goes; `corridor` is the cut section's, for **From section**;
+/// `draw` is the draw tool's state, `None` where there is no 3D view to draw
+/// in.
+fn clip_box_controls(
+    ui: &mut egui_macroquad::egui::Ui,
+    plan: &mut PlanBox,
+    data_offset: [f64; 3],
+    view_box: PlanBox,
+    corridor: Option<PlanBox>,
+    draw: Option<BoxDraw>,
+) -> ClipBoxUi {
+    use egui_macroquad::egui;
+    let before = *plan;
+    let mut out = ClipBoxUi::default();
+    ui.horizontal(|ui| {
+        let mut on = plan.enabled;
+        if ui.checkbox(&mut on, "Clip box").on_hover_text(
+            "Show and work on only what is inside a box turned about the vertical. \
+             Its height is the height filter's. Shift+X switches it on and off.",
+        ).changed() {
+            if on { plan.enable(view_box) } else { plan.enabled = false }
+        }
+        if let Some(d) = draw {
+            let label = match d { BoxDraw::Idle => "Draw", BoxDraw::Placed(_) => "Cancel" };
+            if ui.button(label).on_hover_text("Click both ends of one side, then the opposite side (X)").clicked() {
+                out.draw = true;
+            }
+        }
+        if let Some(c) = corridor
+            && ui.button("From section").on_hover_text("The box the cross-section corridor spans").clicked() {
+                *plan = c;
+        }
+    });
+    if let Some(BoxDraw::Placed(n)) = draw {
+        ui.label(match n {
+            0 => "  Click one corner…",
+            1 => "  Click the other end of that side…",
+            _ => "  Click anywhere on the opposite side…",
+        });
+    }
+    if plan.enabled {
+        // As in the height filter: compare what is stored, not `.changed()`,
+        // which reports egui's own display rounding on every frame.
+        let drag = |ui: &mut egui::Ui, v: &mut f32, offset: f64, speed: f64, suffix: &str| {
+            let mut x = *v as f64 + offset;
+            ui.add(egui::DragValue::new(&mut x).speed(speed).max_decimals(2).suffix(suffix));
+            *v = (x - offset) as f32;
+        };
+        ui.horizontal(|ui| {
+            ui.label("  Centre E:");
+            drag(ui, &mut plan.center[0], data_offset[0], 0.1, " m");
+            ui.label("N:");
+            drag(ui, &mut plan.center[1], data_offset[1], 0.1, " m");
+        });
+        ui.horizontal(|ui| {
+            ui.label("  Length:");
+            drag(ui, &mut plan.length, 0.0, 0.1, " m");
+            ui.label("Width:");
+            drag(ui, &mut plan.width, 0.0, 0.1, " m");
+        });
+        ui.horizontal(|ui| {
+            ui.label("  Rotation:");
+            drag(ui, &mut plan.angle_deg, 0.0, 0.5, "°");
+            ui.label("from east, anticlockwise");
+        });
+        plan.length = plan.length.max(MIN_BOX_SIDE);
+        plan.width = plan.width.max(MIN_BOX_SIDE);
+        // Only when out of range: re-wrapping every frame would move the
+        // value by an ulp and report a change that never ends.
+        if !(-180.0..=180.0).contains(&plan.angle_deg) {
+            plan.angle_deg = (plan.angle_deg + 180.0).rem_euclid(360.0) - 180.0;
+        }
+    }
+    out.changed = *plan != before;
+    out
+}
+
 /// Swap in a new cross section, parking the old one's GPU buffers in `trash`.
 /// They cannot be freed here: most callers are already holding the GL context
 /// to build the replacement. The per-frame drain in the main loop releases
@@ -1555,16 +1850,16 @@ fn set_section(
     *section_data = new;
 }
 
-/// Push the height band onto every loaded data source.
-fn apply_z_clip(
+/// Push the clip box onto every loaded data source.
+fn apply_clip(
     stages: &mut [Stage],
     copc_stages: &mut [CopcStage],
     tile_mgr: &mut Option<TileStageManager>,
-    z_clip: crate::raw_miniquad::ZClip,
+    clip: ClipBox,
 ) {
-    for s in stages.iter_mut() { s.z_clip = z_clip; }
-    for cs in copc_stages.iter_mut() { cs.z_clip = z_clip; }
-    if let Some(mgr) = tile_mgr.as_mut() { mgr.z_clip = z_clip; }
+    for s in stages.iter_mut() { s.clip = clip; }
+    for cs in copc_stages.iter_mut() { cs.clip = clip; }
+    if let Some(mgr) = tile_mgr.as_mut() { mgr.clip = clip; }
 }
 
 /// The class set an op made right now is allowed to touch: the explicit
@@ -1955,7 +2250,7 @@ fn pick_section_point(
     start: (f32, f32),
     end: (f32, f32),
     depth: f32,
-    z_clip: crate::raw_miniquad::ZClip,
+    clip: ClipBox,
     class_vis: ClassVis,
     wx: f32,
     wy: f32,
@@ -1971,8 +2266,9 @@ fn pick_section_point(
 
     let mut best: Option<(LasPoint, glam::Vec2, Arc<ExtraFields>)> = None;
     let mut best_dist = f32::MAX;
+    // Outside the clip box is unpickable, as in 3D. The COPC slice was cut
+    // through the box already, and is re-cut whenever it changes.
     let mut consider = |p: &LasPoint, along: f32, z: f32, x: &Arc<ExtraFields>| {
-        if !z_clip.contains(z) { return; }
         // A hidden class is unpickable in the section view too — the same rule
         // the 3D pick, the lasso and the ground fit follow.
         if !class_vis.contains(effective_class(p)) { return; }
@@ -1989,7 +2285,7 @@ fn pick_section_point(
             let rel_y = pos[1] - start.1;
             let along = rel_x * dir.0 + rel_y * dir.1;
             let perp = rel_x * normal.0 + rel_y * normal.1;
-            if along >= 0.0 && along <= len && perp.abs() <= depth {
+            if along >= 0.0 && along <= len && perp.abs() <= depth && clip.contains(*pos) {
                 consider(&s.cloud.points[i], along, pos[2], &s.cloud.extra_fields);
             }
         }
@@ -2009,7 +2305,7 @@ fn pick_section_point(
                 let rel_y = pos[1] - start.1;
                 let along = rel_x * dir.0 + rel_y * dir.1;
                 let perp = rel_x * normal.0 + rel_y * normal.1;
-                if along >= 0.0 && along <= len && perp.abs() <= depth {
+                if along >= 0.0 && along <= len && perp.abs() <= depth && clip.contains(*pos) {
                     consider(&loaded.cloud.points[i], along, pos[2], &loaded.cloud.extra_fields);
                 }
             }
@@ -2660,6 +2956,7 @@ fn ground_tool_controls(
     max_class: u8,
     class_defs: &Option<ClassDefs>,
     hidden_classes: usize,
+    clip_box_on: bool,
     status: &Option<String>,
     // Ops in the most-edited file, which is what the undo button can reach.
     op_count: usize,
@@ -2682,6 +2979,9 @@ fn ground_tool_controls(
                     if hidden_classes == 1 { "" } else { "es" },
                     if hidden_classes == 1 { "it" } else { "them" }),
         );
+    }
+    if clip_box_on {
+        ui.colored_label(egui::Color32::from_rgb(255, 180, 60), "Clip box on — the lasso reaches only inside it.");
     }
     ui.horizontal(|ui| {
         ui.label("To:");
@@ -2734,7 +3034,7 @@ fn ground_tool_controls(
         // the view, which is worth saying before someone expects it to take
         // only the surface they can see.
         ui.label("An outline selects everything behind it, through the whole");
-        ui.label("depth of the view, within the height filter.");
+        ui.label("depth of the view, within the height filter and clip box.");
         // The same op list the section view's button works on, so a lasso
         // drawn in either view can be taken back from either.
         if ui.add_enabled(op_count > 0, egui::Button::new("Undo last op"))
@@ -3096,11 +3396,15 @@ async fn main() {
     // same defaults, so no rebuild is needed up front.
     let mut height_color_min: f32 = 0.0;
     let mut height_color_max: f32 = height_range;
-    // Height band, in viewer space. Kept separately from `z_clip` so toggling
+    // Height band, in viewer space. Kept separately from `clip` so toggling
     // the filter off and on again restores the band the operator set up.
     let mut z_clip_enabled = false;
     let mut z_clip_lo: f32 = 0.0;
     let mut z_clip_hi: f32 = height_range;
+    // The clip box's plan rectangle, and the corners the draw tool has placed
+    // so far. Off until asked for; kept while off, like the band.
+    let mut plan_box = PlanBox::default();
+    let mut box_clicks: Vec<(f32, f32)> = Vec::new();
     // Which classes are shown. A view setting like the height band: not saved
     // to classes.txt, and deliberately not applied to export — see the note in
     // the Classes window.
@@ -3430,6 +3734,10 @@ async fn main() {
                 z_clip_lo = 0.0;
                 z_clip_hi = height_range;
                 z_clip_enabled = false;
+                // Viewer space moved with the origin; a box from before would
+                // land somewhere arbitrary in the new data.
+                plan_box = PlanBox::default();
+                box_clicks.clear();
             }
             let InternalGlContext { quad_context: ctx, .. } = unsafe { get_internal_gl() };
             let is_copc = match source {
@@ -3527,14 +3835,21 @@ async fn main() {
             height_range = 100.0;
         }
 
-        // Height band in force this frame. Pushed unconditionally so a file
-        // loaded mid-session picks it up without any special casing.
-        let z_clip = if z_clip_enabled {
-            crate::raw_miniquad::ZClip { min: z_clip_lo, max: z_clip_hi }
-        } else {
-            crate::raw_miniquad::ZClip::OPEN
+        // Clip box in force this frame. Pushed unconditionally so a file
+        // loaded mid-session picks it up without any special casing. While a
+        // new box is being drawn the old one is lifted, so the corners can be
+        // placed against what lies outside it.
+        let plan_in_force = PlanBox { enabled: plan_box.enabled && app_mode != AppMode::ClipBoxDraw, ..plan_box };
+        let clip = current_clip(z_clip_enabled.then_some((z_clip_lo, z_clip_hi)), &plan_in_force);
+        apply_clip(&mut stages, &mut copc_stages, &mut tile_mgr, clip);
+        // What the clip box controls offer: the view's box for one switched
+        // on before it was drawn, and the cross section's.
+        let view_box = PlanBox::around_view(orbit_pivot, right, ortho_scale);
+        let corridor_box = match (section_start, section_end) {
+            (Some(a), Some(b)) => PlanBox::from_corridor(a, b, section_depth),
+            _ => None,
         };
-        apply_z_clip(&mut stages, &mut copc_stages, &mut tile_mgr, z_clip);
+        let box_draw = if app_mode == AppMode::ClipBoxDraw { BoxDraw::Placed(box_clicks.len()) } else { BoxDraw::Idle };
         // Polylines are stored in world f64 and drawn from a viewer-space
         // cache. The origin is re-pinned whenever everything is unloaded and
         // new data arrives somewhere else, so the caches are checked against
@@ -3617,6 +3932,9 @@ async fn main() {
                 } else {
                     ground_lasso.clear();
                 }
+            } else if app_mode == AppMode::ClipBoxDraw {
+                // As the lassos: the corners first, then the tool.
+                if box_clicks.is_empty() { app_mode = AppMode::View3D; } else { box_clicks.clear(); }
             } else if app_mode == AppMode::Digitise {
                 // Esc drops the line in progress; a second Esc leaves the mode.
                 // Same shape as the lasso, so the two do not need learning
@@ -3793,6 +4111,42 @@ async fn main() {
                 draw_text("start", sx0 + 3.0, 30.0, 16.0, YELLOW);
                 draw_text(&format!("{:.1}m", sec.length), sx1 + 3.0, 30.0, 16.0, YELLOW);
 
+                // ---- Where the clip box cuts the slice ----
+                // An end of the slice that is the box's rather than the
+                // section line's, and the band's top and bottom: the slice
+                // stops there because of the box, not because the data does.
+                if let (Some(start), Some(end)) = (section_start, section_end) {
+                    let col = Color { a: 0.8, ..CLIP_BOX_COLOR };
+                    let (top, bottom) = (view_rect.y, view_rect.y + view_rect.h);
+                    let len = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt();
+                    if clip.has_plan() {
+                        match slice_in_box(&clip, start, end, section_depth) {
+                            Some((a0, a1)) => {
+                                for (a, cut) in [(a0, a0 > 0.005), (a1, a1 < len - 0.005)] {
+                                    if !cut { continue; }
+                                    let sx = world_to_screen_x(a);
+                                    draw_line(sx, top, sx, bottom, 1.5, col);
+                                    draw_text(&format!("box {a:.2}m"), sx + 3.0, 48.0, 16.0, col);
+                                }
+                            }
+                            None => {
+                                draw_text(
+                                    "The section lies outside the clip box",
+                                    view_rect.x + 10.0, 48.0, 18.0, col,
+                                );
+                            }
+                        }
+                    }
+                    if clip.has_band() {
+                        for (z, name) in [(clip.z_max, "band top"), (clip.z_min, "band bottom")] {
+                            let sy = world_to_screen_y(z);
+                            if sy < top || sy > bottom { continue; }
+                            draw_line(view_rect.x, sy, view_rect.x + view_rect.w, sy, 1.5, col);
+                            draw_text(name, view_rect.x + view_rect.w - 90.0, sy - 3.0, 16.0, col);
+                        }
+                    }
+                }
+
                 if !poly_files.is_empty() &&
                     let (Some(start), Some(end)) = (section_start, section_end) {
                         polylines::draw_section(
@@ -3939,7 +4293,11 @@ async fn main() {
 
             let prev_color_mode = section_color_mode;
             let mut height_color_changed = false;
-            let mut z_clip_changed = false;
+            let mut band_changed = false;
+            let mut clip_changed = false;
+            let mut depth_changed = false;
+            // To fall back to, should a wider corridor not fit.
+            let depth_before = section_depth;
             let mut egui_wants_sec_pointer = false;
             let mut egui_wants_sec_keyboard = false;
             let mut class_colors_changed = false;
@@ -3982,14 +4340,17 @@ async fn main() {
                             digitise.clear();
                             leave_corridor = true;
                         }
+                        depth_changed = section_depth_control(ui, &mut section_depth);
                         ui.separator();
                         color_mode_picker(ui, &mut section_color_mode, !extra_fields_ui.is_empty());
                         extra_color_controls(ui, section_color_mode, &extra_fields_ui, &mut extra_color, &mut extra_pick);
                         height_color_changed = height_color_controls(ui, section_color_mode, &mut height_color_min, &mut height_color_max, data_offset[2]);
-                        z_clip_changed = z_clip_controls(
+                        band_changed = z_clip_controls(
                             ui, &mut z_clip_enabled, &mut z_clip_lo, &mut z_clip_hi,
                             data_offset[2], height_range,
                         );
+                        let box_ui = clip_box_controls(ui, &mut plan_box, data_offset, view_box, corridor_box, None);
+                        clip_changed = band_changed || box_ui.changed;
                         ui.horizontal(|ui| {
                             ui.label("Background:");
                             let mut bg_egui = mq_to_egui(background);
@@ -4061,6 +4422,12 @@ async fn main() {
                         ui.separator();
                         if classify_supported {
                             ui.label("Classify:");
+                            if clip.has_plan() {
+                                ui.colored_label(
+                                    egui_macroquad::egui::Color32::from_rgb(255, 180, 60),
+                                    "Clip box on — the lasso reaches only inside it.",
+                                );
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("To:");
                                 class_picker(ui, "classify_to", &mut classify_target, max_class, &class_defs);
@@ -4156,7 +4523,7 @@ async fn main() {
             // against the full dataset range wastes most of the gradient on
             // levels that are no longer drawn. Route it through the existing
             // height-colour path rather than adding a parallel one.
-            if z_clip_changed {
+            if band_changed {
                 let (new_min, new_max) = if z_clip_enabled {
                     (z_clip_lo, z_clip_hi)
                 } else {
@@ -4235,6 +4602,77 @@ async fn main() {
                 None => {}
             }
 
+            // The sources took the clip box at the top of the frame, before the
+            // panel changed it; the corridor and the re-cuts below have to see
+            // the new one.
+            if clip_changed {
+                let clip = current_clip(z_clip_enabled.then_some((z_clip_lo, z_clip_hi)), &plan_box);
+                apply_clip(&mut stages, &mut copc_stages, &mut tile_mgr, clip);
+            }
+
+            // ---- A new depth or clip box changes what the corridor holds ----
+            // The pinned corridor was chosen for the old depth and box; a wider
+            // one reaches nodes that were never loaded, and a slice cut from
+            // the old set would be thinned there. Re-pin, and stream in what is
+            // missing. A narrower one is already resident and only re-cuts.
+            if (clip_changed || depth_changed) && corridor_pinned
+                && let (Some(start), Some(end)) = (section_start, section_end) {
+                    let then = match app_mode {
+                        AppMode::SectionLasso => CorridorThen::Lasso,
+                        AppMode::SectionDigitise => CorridorThen::Digitise,
+                        AppMode::SectionCorridorLoad => corridor_then,
+                        _ => CorridorThen::View,
+                    };
+                    let pin = |copc_stages: &mut [CopcStage], depth: f32| -> i64 {
+                        copc_stages.iter_mut().map(|cs| cs.pin_corridor(start, end, depth).1).sum()
+                    };
+                    let mut pts = pin(&mut copc_stages, section_depth);
+                    let mut refusal = None;
+                    if pts > CORRIDOR_POINT_LIMIT && depth_changed {
+                        // The depth is the only thing that moved: keep the old one.
+                        refusal = Some(format!(
+                            "A {:.2} m depth would put {:.1}M points in the corridor (limit {:.0}M) — \
+                             depth kept at {:.2} m.",
+                            section_depth, pts as f64 / 1e6, CORRIDOR_POINT_LIMIT as f64 / 1e6, depth_before,
+                        ));
+                        section_depth = depth_before;
+                        depth_changed = false;
+                        pts = pin(&mut copc_stages, section_depth);
+                    }
+                    if pts > CORRIDOR_POINT_LIMIT {
+                        // The box let more in than the corridor may hold. The
+                        // slice falls back to the resident sample, which must
+                        // not be classified or snapped to.
+                        for cs in copc_stages.iter_mut() { cs.clear_pins(); }
+                        corridor_pinned = false;
+                        refusal = Some(format!(
+                            "The clip box now lets {:.1}M points into the corridor (limit {:.0}M) — \
+                             narrow it, or the depth, before {}.",
+                            pts as f64 / 1e6, CORRIDOR_POINT_LIMIT as f64 / 1e6, then.purpose(),
+                        ));
+                        if matches!(app_mode, AppMode::SectionLasso | AppMode::SectionDigitise | AppMode::SectionCorridorLoad) {
+                            lasso.clear();
+                            digitise.clear();
+                            corridor_status = None;
+                            app_mode = AppMode::SectionView;
+                        }
+                    } else {
+                        corridor_total_points = pts;
+                        let pending: usize = copc_stages.iter().map(|cs| cs.pins_pending()).sum();
+                        if pending > 0 {
+                            corridor_then = then;
+                            app_mode = AppMode::SectionCorridorLoad;
+                        }
+                    }
+                    if let Some(msg) = refusal {
+                        if then == CorridorThen::Digitise {
+                            digitise.status = Some(msg);
+                        } else {
+                            classify_status = Some(msg);
+                        }
+                    }
+            }
+
             // ---- Starting the lasso pulls in the full-resolution corridor ----
             // Digitising in the section needs the same, for the same reason: a
             // snap over the thinned LOD sample would be quietly wrong.
@@ -4297,16 +4735,19 @@ async fn main() {
                 && let (Some(start), Some(end)) = (section_start, section_end) {
                     // The op is stored in absolute world coordinates so it stays
                     // meaningful independently of the viewer origin, and of which
-                    // nodes happened to be resident when it was drawn.
+                    // nodes happened to be resident when it was drawn. The clip
+                    // box goes in with it: the slice showed nothing outside it,
+                    // so a lasso drawn past its edge must not reach there.
                     let op = crate::classify::ClassOp::corridor(
                         0,
                         (start.0 as f64 + data_offset[0], start.1 as f64 + data_offset[1]),
                         (end.0 as f64 + data_offset[0], end.1 as f64 + data_offset[1]),
                         section_depth as f64,
                         lasso.iter().map(|v| (v.x as f64, v.y as f64 + data_offset[2])).collect(),
+                        z_clip_enabled.then(|| (z_clip_lo as f64 + data_offset[2], z_clip_hi as f64 + data_offset[2])),
                         classify_target,
                         op_from_mask(classify_from, class_vis),
-                    );
+                    ).with_clip(plan_box.world_rect(data_offset));
 
                     // One seq for every file the op lands in; see `next_class_seq`.
                     let seq = next_class_seq(&stages, &copc_stages);
@@ -4461,7 +4902,7 @@ async fn main() {
                         if let (Some(start), Some(end)) = (section_start, section_end) {
                             sec_picked_point = pick_section_point(
                                 &stages, &copc_stages, &copc_section_raw, &tile_mgr,
-                                start, end, section_depth, z_clip, class_vis, wx, wy,
+                                start, end, section_depth, clip, class_vis, wx, wy,
                             );
                         }
                     }
@@ -4505,10 +4946,11 @@ async fn main() {
                 }
             }
             // The COPC section keeps a cache of the points it cut, filtered by
-            // the band that was in force at the time. Widening the band cannot
-            // be served from that cache, so re-cut from the pinned corridor —
-            // which is still resident, so this stays a memory operation.
-            if (z_clip_changed || class_vis_changed) && !copc_stages.is_empty()
+            // the clip box that was in force at the time. Widening the box
+            // cannot be served from that cache, so re-cut from the pinned
+            // corridor — which is still resident, so this stays a memory
+            // operation.
+            if (clip_changed || class_vis_changed || depth_changed) && !copc_stages.is_empty()
                 && let (Some(start), Some(end)) = (section_start, section_end) {
                     let mut per_stage_raw: Vec<Vec<(LasPoint, f32, f32)>> = Vec::new();
                     let (mut h_min, mut h_max) = (f32::MAX, f32::MIN);
@@ -4554,7 +4996,7 @@ async fn main() {
                 for cs in copc_stages.iter_mut() { cs.rebuild_colors(&mut *gl.quad_context, color_mode); }
                 if let Some(mgr) = tile_mgr.as_mut() { mgr.rebuild_colors(&mut *gl.quad_context, color_mode); }
             }
-            if (section_color_mode != prev_color_mode || height_rebuild || class_rebuild || extra_rebuild) &&
+            if (section_color_mode != prev_color_mode || height_rebuild || class_rebuild || extra_rebuild || clip_changed || depth_changed) &&
                 let (Some(start), Some(end)) = (section_start, section_end) {
                     let gl = unsafe { get_internal_gl() };
                     if !stages.is_empty() {
@@ -4584,6 +5026,8 @@ async fn main() {
 
         // ---- 3D view modes (shared navigation) ----
         let mut start_ground_lasso: Option<LassoKind> = None;
+        // The clip box's Draw button, or `X`: start the draw tool, or leave it.
+        let mut toggle_box_draw = false;
         let mut apply_ground_lasso = false;
         let mut undo_class_op = false;
         // Counted as the section view counts it: the ops in the most-edited file.
@@ -4630,6 +5074,16 @@ async fn main() {
                     app_mode = AppMode::View3D;
                 }
                 _ => {}
+            }
+        }
+        // ---- Clip box ----
+        // `X` draws a new box, toggling like the lassos; Shift+X switches the
+        // box on and off, to look at what is around it and come back.
+        if is_key_pressed(KeyCode::X) && !egui_wants_keyboard_prev {
+            if is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift) {
+                if plan_box.enabled { plan_box.enabled = false } else { plan_box.enable(view_box) }
+            } else if matches!(app_mode, AppMode::View3D | AppMode::PointPick | AppMode::ClipBoxDraw) {
+                toggle_box_draw = true;
             }
         }
         // ---- Digitising ----
@@ -4728,9 +5182,9 @@ async fn main() {
         let (_mwx, mwy) = if egui_wants_pointer_prev { (0.0, 0.0) } else { mouse_wheel() };
         if app_mode == AppMode::SectionAdjustDepth {
             if mwy.abs() > 0.001 {
-                let factor = if mwy > 0.0 { 1.2 } else { 0.8 };
-                section_depth *= factor;
-                section_depth = section_depth.clamp(0.1, 500.0);
+                // Even steps either way, so a notch back undoes a notch.
+                let factor = if mwy > 0.0 { 1.2 } else { 1.0 / 1.2 };
+                section_depth = (section_depth * factor).clamp(SECTION_DEPTH_MIN, SECTION_DEPTH_MAX);
             }
         } else if mwy.abs() > 0.001 && !(snap_tool && ctrl_down) {
             // Ctrl + wheel is the snap radius while a snapping tool is active,
@@ -4778,6 +5232,7 @@ async fn main() {
         let mode_uses_click = matches!(app_mode,
             AppMode::SectionPickStart | AppMode::SectionPickEnd |
             AppMode::SectionAdjustDepth | AppMode::GroundLasso | AppMode::Digitise | AppMode::EditLines |
+            AppMode::ClipBoxDraw |
             AppMode::PointPick | AppMode::MeasureFirst | AppMode::MeasureSecond
         );
         pivot_locked = false;
@@ -4854,6 +5309,29 @@ async fn main() {
         // World units one screen pixel spans, under the orthographic camera.
         // Turns a pixel width into the world-space geometry that carries it.
         let metres_per_pixel = ortho_scale * 2.0 / view_rect.h.max(1.0);
+
+        // The clip box sits in the band, so its corners are placed on the
+        // band's mid-height: from an oblique view that is where its walls are.
+        let box_mid_z = if z_clip_enabled { (z_clip_lo + z_clip_hi) * 0.5 } else { mid_z };
+        let box_cursor = screen_to_world_xy(mx, my, &view_proj, box_mid_z, view_rect);
+        if app_mode == AppMode::ClipBoxDraw {
+            if !ui_has_pointer && is_mouse_button_pressed(MouseButton::Left)
+                && let Some(w) = box_cursor {
+                    match box_clicks.as_slice() {
+                        [a, b] => if let Some(p) = PlanBox::from_clicks(*a, *b, w) {
+                            plan_box = p;
+                            box_clicks.clear();
+                            app_mode = AppMode::View3D;
+                        },
+                        // A second click on the first is a slip, not a side.
+                        [a] if (w.0 - a.0).hypot(w.1 - a.1) < MIN_BOX_SIDE => {}
+                        _ => box_clicks.push(w),
+                    }
+            }
+            if !egui_wants_keyboard_prev && is_key_pressed(KeyCode::Backspace) { box_clicks.pop(); }
+        }
+        let box_z = if z_clip_enabled { (z_clip_lo, z_clip_hi) } else { (0.0, height_range) };
+        let box_lines = clip_box_lines(&clip, app_mode == AppMode::ClipBoxDraw, &box_clicks, box_cursor, box_z);
 
         if app_mode == AppMode::GroundLasso {
             if !ui_has_pointer && is_mouse_button_pressed(MouseButton::Left) {
@@ -5073,13 +5551,13 @@ async fn main() {
             Some(anchor) if app_mode == AppMode::Digitise && digitise.edge.enabled => {
                 let (lo, hi) = digitise.edge.window_box(anchor, data_offset);
                 // Anything that changes which points the window holds: COPC
-                // nodes arriving, a tile loading, the height band, and the
+                // nodes arriving, a tile loading, the clip box, and the
                 // visible classes — hiding a class to steer the tracer has to
                 // reach the raster.
                 let resident = stages.iter().filter(|s| s.visible).map(|s| s.resident_in_box(lo, hi)).sum::<usize>()
                     + copc_stages.iter().filter(|c| c.visible).map(|c| c.resident_in_box(lo, hi)).sum::<usize>()
                     + tile_mgr.as_ref().map_or(0, |m| m.resident_in_box(lo, hi));
-                let data_sig = resident ^ filter_signature(z_clip, class_vis);
+                let data_sig = resident ^ filter_signature(clip, class_vis);
                 digitise.edge.update(anchor, data_offset, data_sig, get_time(), |(lo, hi)| {
                     let mut samples = Vec::new();
                     for st in stages.iter().filter(|s| s.visible) { st.edge_samples(lo, hi, &mut samples); }
@@ -5170,14 +5648,14 @@ async fn main() {
                 // the layers this frame draws them.
                 let layer_points = !layers_drawn;
                 if layer_points {
-                    layers.draw_points(&mut *gl.quad_context, &view_proj, point_size, z_clip, false);
+                    layers.draw_points(&mut *gl.quad_context, &view_proj, point_size, clip, false);
                 }
                 if edl_enabled {
                     edl_renderer.apply(&mut *gl.quad_context, edl_strength, vp);
                     // Or every overlay below draws over the cloud.
                     edl_renderer.restore_depth(&mut *gl.quad_context, vp, |ctx| {
                         for s in &stages { s.draw_visible(ctx, &view_proj, point_size, true); }
-                        if layer_points { layers.draw_points(ctx, &view_proj, point_size, z_clip, true); }
+                        if layer_points { layers.draw_points(ctx, &view_proj, point_size, clip, true); }
                     });
                 } else {
                     gl.quad_context.end_render_pass();
@@ -5186,11 +5664,11 @@ async fn main() {
             };
             // Meshes and splats over the cloud, depth-tested against it, and
             // under the overlays.
-            draw_layers(&layers, &mut layers_drawn, &view_proj, front, right, up, view_rect, z_clip);
+            draw_layers(&layers, &mut layers_drawn, &view_proj, front, right, up, view_rect, clip);
 
             draw_3d_overlays(
                 app_mode, measure_a, measure_b, section_start, section_end,
-                cursor_world, section_depth, mid_z, height_range, ortho_scale,
+                cursor_world, section_depth, mid_z, height_range, ortho_scale, &box_lines,
             );
             // Vector overlays are real 3D geometry, so they are occluded by the
             // points in front of them — which is the only way to judge where a
@@ -5218,7 +5696,7 @@ async fn main() {
             // egui UI
             let prev_color_mode = color_mode;
             let mut height_color_changed = false;
-            let mut z_clip_changed = false;
+            let mut band_changed = false;
             let overrides_before: Vec<Option<[f32; 3]>> =
                 stages.iter().map(|s| s.rgb_override).collect();
             let mut new_overrides = overrides_before.clone();
@@ -5241,7 +5719,7 @@ async fn main() {
                         let section_label = match app_mode {
                             AppMode::View3D | AppMode::PointPick | AppMode::MeasureFirst
                                 | AppMode::MeasureSecond | AppMode::GroundLasso
-                                | AppMode::Digitise | AppMode::EditLines => "Cross Section",
+                                | AppMode::Digitise | AppMode::EditLines | AppMode::ClipBoxDraw => "Cross Section",
                             AppMode::SectionPickStart => "Click start point... (Esc to cancel)",
                             AppMode::SectionPickEnd => "Click end point... (Esc to cancel)",
                             AppMode::SectionAdjustDepth => "Scroll depth, click to confirm",
@@ -5264,6 +5742,9 @@ async fn main() {
                             }
                         }
 
+                        if matches!(app_mode, AppMode::SectionPickStart | AppMode::SectionPickEnd | AppMode::SectionAdjustDepth) {
+                            section_depth_control(ui, &mut section_depth);
+                        }
                         let pick_label = if app_mode == AppMode::PointPick {
                             "Click a point... (Esc to cancel)"
                         } else {
@@ -5296,10 +5777,13 @@ async fn main() {
                         color_mode_picker(ui, &mut color_mode, !extra_fields_ui.is_empty());
                         extra_color_controls(ui, color_mode, &extra_fields_ui, &mut extra_color, &mut extra_pick);
                         height_color_changed = height_color_controls(ui, color_mode, &mut height_color_min, &mut height_color_max, data_offset[2]);
-                        z_clip_changed = z_clip_controls(
+                        band_changed = z_clip_controls(
                             ui, &mut z_clip_enabled, &mut z_clip_lo, &mut z_clip_hi,
                             data_offset[2], height_range,
                         );
+                        // Nothing to rebuild here when the box moves: the 3D
+                        // view takes it as a shader uniform every frame.
+                        toggle_box_draw |= clip_box_controls(ui, &mut plan_box, data_offset, view_box, corridor_box, Some(box_draw)).draw;
                         ui.horizontal(|ui| {
                             ui.label("Background:");
                             let mut bg_egui = mq_to_egui(background);
@@ -5383,9 +5867,6 @@ async fn main() {
                                 }
                             });
                         }
-                        if app_mode == AppMode::SectionAdjustDepth {
-                            ui.label(format!("Section depth: {:.1}m", section_depth));
-                        }
                         if let (Some(a), Some(b)) = (measure_a, measure_b) {
                             // All stages share `data_offset` as the viewer origin,
                             // so measure positions translate back to world coords with it.
@@ -5430,7 +5911,7 @@ async fn main() {
                     if let Some(kind) = ground_tool_controls(
                         ui, &mut app_mode, ground_lasso.len(), lasso_kind,
                         &mut classify_target, &mut classify_from, &mut ground_offset,
-                        max_class, &class_defs, class_vis.inverted().count() as usize, &ground_status,
+                        max_class, &class_defs, class_vis.inverted().count() as usize, clip.has_plan(), &ground_status,
                         class_op_count, &mut undo_class_op,
                         &mut apply_ground_lasso, &mut cancel_ground_lasso,
                     ) { start_ground_lasso = Some(kind); }
@@ -5464,7 +5945,7 @@ async fn main() {
             // against the full dataset range wastes most of the gradient on
             // levels that are no longer drawn. Route it through the existing
             // height-colour path rather than adding a parallel one.
-            if z_clip_changed {
+            if band_changed {
                 let (new_min, new_max) = if z_clip_enabled {
                     (z_clip_lo, z_clip_hi)
                 } else {
@@ -5533,7 +6014,7 @@ async fn main() {
                         picked_point = pick_across(&view_proj, mx, my);
                         picked_layer_point = None;
                         let mpp_phys = ortho_scale * 2.0 / (view_rect.gl().3.max(1) as f32);
-                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, z_clip) {
+                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, clip) {
                             let mpp = ortho_scale * 2.0 / view_rect.h.max(1.0);
                             let stands = picked_point.is_some_and(|(si, idx)| {
                                 cloud_pick_stands(Vec3::from(stages[si].positions[idx]), t, &view_proj, mx, my, view_rect, mpp)
@@ -5639,13 +6120,22 @@ async fn main() {
 
         // ---- COPC mode rendering ----
         if !copc_stages.is_empty() {
+            // How deep a plan clip box can be loaded, over every file at once
+            // so that they share the budget level by level.
+            let box_depth = {
+                let mut per_level = [0i64; crate::raw_miniquad::COPC_MAX_LEVEL + 1];
+                for cs in &copc_stages {
+                    for (sum, n) in per_level.iter_mut().zip(cs.box_level_points(&view_proj)) { *sum += n; }
+                }
+                crate::raw_miniquad::box_depth(&per_level, crate::raw_miniquad::COPC_POINT_BUDGET as i64)
+            };
             // Update LOD: load/unload nodes for current view (non-blocking).
             {
                 let mut gl = unsafe { get_internal_gl() };
                 gl.flush();
                 let mut loaded_so_far: i32 = 0;
                 for cs in copc_stages.iter_mut() {
-                    cs.update_view(&mut *gl.quad_context, &view_proj, ortho_scale, screen_height(), color_mode, loaded_so_far);
+                    cs.update_view(&mut *gl.quad_context, &view_proj, ortho_scale, screen_height(), color_mode, loaded_so_far, box_depth);
                     loaded_so_far += cs.total_loaded_points();
                 }
             }
@@ -5679,14 +6169,14 @@ async fn main() {
                 // the layers this frame draws them.
                 let layer_points = !layers_drawn;
                 if layer_points {
-                    layers.draw_points(&mut *gl.quad_context, &view_proj, point_size, z_clip, false);
+                    layers.draw_points(&mut *gl.quad_context, &view_proj, point_size, clip, false);
                 }
                 if edl_enabled {
                     edl_renderer.apply(&mut *gl.quad_context, edl_strength, vp);
                     // Or every overlay below draws over the cloud.
                     edl_renderer.restore_depth(&mut *gl.quad_context, vp, |ctx| {
                         for cs in &copc_stages { cs.draw_visible(ctx, &view_proj, point_size, true); }
-                        if layer_points { layers.draw_points(ctx, &view_proj, point_size, z_clip, true); }
+                        if layer_points { layers.draw_points(ctx, &view_proj, point_size, clip, true); }
                     });
                 } else {
                     gl.quad_context.end_render_pass();
@@ -5695,11 +6185,11 @@ async fn main() {
             };
             // Meshes and splats over the cloud, depth-tested against it, and
             // under the overlays.
-            draw_layers(&layers, &mut layers_drawn, &view_proj, front, right, up, view_rect, z_clip);
+            draw_layers(&layers, &mut layers_drawn, &view_proj, front, right, up, view_rect, clip);
 
             draw_3d_overlays(
                 app_mode, measure_a, measure_b, section_start, section_end,
-                cursor_world, section_depth, mid_z, height_range, ortho_scale,
+                cursor_world, section_depth, mid_z, height_range, ortho_scale, &box_lines,
             );
             // Vector overlays are real 3D geometry, so they are occluded by the
             // points in front of them — which is the only way to judge where a
@@ -5727,7 +6217,7 @@ async fn main() {
             // egui UI
             let prev_color_mode = color_mode;
             let mut height_color_changed = false;
-            let mut z_clip_changed = false;
+            let mut band_changed = false;
             let mut egui_wants_pointer = false;
             let mut egui_wants_keyboard = false;
             let mut do_zoom_all = false;
@@ -5746,7 +6236,7 @@ async fn main() {
                         let section_label = match app_mode {
                             AppMode::View3D | AppMode::PointPick | AppMode::MeasureFirst
                                 | AppMode::MeasureSecond | AppMode::GroundLasso
-                                | AppMode::Digitise | AppMode::EditLines => "Cross Section",
+                                | AppMode::Digitise | AppMode::EditLines | AppMode::ClipBoxDraw => "Cross Section",
                             AppMode::SectionPickStart => "Click start point... (Esc to cancel)",
                             AppMode::SectionPickEnd => "Click end point... (Esc to cancel)",
                             AppMode::SectionAdjustDepth => "Scroll depth, click to confirm",
@@ -5769,6 +6259,9 @@ async fn main() {
                                     corridor_status = None;
                                 }
                             }
+                        }
+                        if matches!(app_mode, AppMode::SectionPickStart | AppMode::SectionPickEnd | AppMode::SectionAdjustDepth) {
+                            section_depth_control(ui, &mut section_depth);
                         }
                         let pick_label = if app_mode == AppMode::PointPick {
                             "Click a point... (Esc to cancel)"
@@ -5794,10 +6287,13 @@ async fn main() {
                         color_mode_picker(ui, &mut color_mode, !extra_fields_ui.is_empty());
                         extra_color_controls(ui, color_mode, &extra_fields_ui, &mut extra_color, &mut extra_pick);
                         height_color_changed = height_color_controls(ui, color_mode, &mut height_color_min, &mut height_color_max, data_offset[2]);
-                        z_clip_changed = z_clip_controls(
+                        band_changed = z_clip_controls(
                             ui, &mut z_clip_enabled, &mut z_clip_lo, &mut z_clip_hi,
                             data_offset[2], height_range,
                         );
+                        // Nothing to rebuild here when the box moves: the 3D
+                        // view takes it as a shader uniform every frame.
+                        toggle_box_draw |= clip_box_controls(ui, &mut plan_box, data_offset, view_box, corridor_box, Some(box_draw)).draw;
                         ui.horizontal(|ui| {
                             ui.label("Background:");
                             let mut bg_egui = mq_to_egui(background);
@@ -5848,15 +6344,18 @@ async fn main() {
                         let target_depth = if mpp > 0.0 && spacing0 > 0.0 {
                             ((spacing0 as f32 / mpp).log2().ceil() as i32).max(0)
                         } else { 0 };
-                        if app_mode == AppMode::SectionAdjustDepth {
-                            ui.label(format!("Section depth: {:.1}m", section_depth));
-                        }
                         let total_pts: i32 = copc_stages.iter().map(|cs| cs.total_loaded_points()).sum();
                         let total_nodes: usize = copc_stages.iter().map(|cs| cs.loaded_node_count()).sum();
                         let total_inflight: usize = copc_stages.iter().map(|cs| cs.pending_count()).sum();
+                        // Inside a plan clip box the budget, not the zoom, sets the depth.
+                        let lod = if box_depth > target_depth {
+                            format!("LOD {box_depth} in the box")
+                        } else {
+                            format!("LOD {target_depth}")
+                        };
                         ui.label(format!(
-                            "COPC | {}/{} pts | {} nodes | LOD {} | {} in-flight | FPS: {:.0}",
-                            drawn, total_pts, total_nodes, target_depth, total_inflight,
+                            "COPC | {}/{} pts | {} nodes | {lod} | {} in-flight | FPS: {:.0}",
+                            drawn, total_pts, total_nodes, total_inflight,
                             1.0 / get_frame_time(),
                         ));
                         ui.separator();
@@ -5925,7 +6424,7 @@ async fn main() {
                     if let Some(kind) = ground_tool_controls(
                         ui, &mut app_mode, ground_lasso.len(), lasso_kind,
                         &mut classify_target, &mut classify_from, &mut ground_offset,
-                        max_class, &class_defs, class_vis.inverted().count() as usize, &ground_status,
+                        max_class, &class_defs, class_vis.inverted().count() as usize, clip.has_plan(), &ground_status,
                         class_op_count, &mut undo_class_op,
                         &mut apply_ground_lasso, &mut cancel_ground_lasso,
                     ) { start_ground_lasso = Some(kind); }
@@ -5959,7 +6458,7 @@ async fn main() {
             // against the full dataset range wastes most of the gradient on
             // levels that are no longer drawn. Route it through the existing
             // height-colour path rather than adding a parallel one.
-            if z_clip_changed {
+            if band_changed {
                 let (new_min, new_max) = if z_clip_enabled {
                     (z_clip_lo, z_clip_hi)
                 } else {
@@ -6029,7 +6528,7 @@ async fn main() {
                         let best_pos = hit.as_ref().map(|h| h.2);
                         picked_copc_point = hit.map(|(ci, p, _)| (p, copc_stages[ci].extra_fields.clone()));
                         let mpp_phys = ortho_scale * 2.0 / (view_rect.gl().3.max(1) as f32);
-                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, z_clip) {
+                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, clip) {
                             let mpp = ortho_scale * 2.0 / view_rect.h.max(1.0);
                             if best_pos.is_some_and(|p| cloud_pick_stands(p, t, &view_proj, mx, my, view_rect, mpp)) {
                                 picked_layer_point = None;
@@ -6191,21 +6690,21 @@ async fn main() {
                 // the layers this frame draws them.
                 let layer_points = !layers_drawn;
                 if layer_points {
-                    layers.draw_points(&mut *gl.quad_context, &view_proj, point_size, z_clip, false);
+                    layers.draw_points(&mut *gl.quad_context, &view_proj, point_size, clip, false);
                 }
                 if edl_enabled {
                     edl_renderer.apply(&mut *gl.quad_context, edl_strength, vp);
                     // Or every overlay below draws over the cloud.
                     edl_renderer.restore_depth(&mut *gl.quad_context, vp, |ctx| {
                         mgr.draw_visible(ctx, &view_proj, point_size, true);
-                        if layer_points { layers.draw_points(ctx, &view_proj, point_size, z_clip, true); }
+                        if layer_points { layers.draw_points(ctx, &view_proj, point_size, clip, true); }
                     });
                 } else {
                     gl.quad_context.end_render_pass();
                 }
                 result
             };
-            draw_layers(&layers, &mut layers_drawn, &view_proj, front, right, up, view_rect, z_clip);
+            draw_layers(&layers, &mut layers_drawn, &view_proj, front, right, up, view_rect, clip);
 
             // Tile footprints, after the composite for the same reason as the
             // overlays: a footprint over loaded points would otherwise be
@@ -6237,7 +6736,7 @@ async fn main() {
 
             draw_3d_overlays(
                 app_mode, measure_a, measure_b, section_start, section_end,
-                cursor_world, section_depth, mid_z, height_range, ortho_scale,
+                cursor_world, section_depth, mid_z, height_range, ortho_scale, &box_lines,
             );
             // Vector overlays are real 3D geometry, so they are occluded by the
             // points in front of them — which is the only way to judge where a
@@ -6280,7 +6779,7 @@ async fn main() {
             // egui UI
             let prev_color_mode = color_mode;
             let mut height_color_changed = false;
-            let mut z_clip_changed = false;
+            let mut band_changed = false;
             let mut egui_wants_pointer = false;
             let mut egui_wants_keyboard = false;
             let mut request_load: Option<usize> = None;
@@ -6303,7 +6802,7 @@ async fn main() {
                         let section_label = match app_mode {
                             AppMode::View3D | AppMode::PointPick | AppMode::MeasureFirst
                                 | AppMode::MeasureSecond | AppMode::GroundLasso
-                                | AppMode::Digitise | AppMode::EditLines => "Cross Section",
+                                | AppMode::Digitise | AppMode::EditLines | AppMode::ClipBoxDraw => "Cross Section",
                             AppMode::SectionPickStart => "Click start point... (Esc to cancel)",
                             AppMode::SectionPickEnd => "Click end point... (Esc to cancel)",
                             AppMode::SectionAdjustDepth => "Scroll depth, click to confirm",
@@ -6327,6 +6826,9 @@ async fn main() {
                         }
 
                         // Point pick button
+                        if matches!(app_mode, AppMode::SectionPickStart | AppMode::SectionPickEnd | AppMode::SectionAdjustDepth) {
+                            section_depth_control(ui, &mut section_depth);
+                        }
                         let pick_label = if app_mode == AppMode::PointPick {
                             "Click a point... (Esc to cancel)"
                         } else {
@@ -6359,10 +6861,13 @@ async fn main() {
                         color_mode_picker(ui, &mut color_mode, !extra_fields_ui.is_empty());
                         extra_color_controls(ui, color_mode, &extra_fields_ui, &mut extra_color, &mut extra_pick);
                         height_color_changed = height_color_controls(ui, color_mode, &mut height_color_min, &mut height_color_max, data_offset[2]);
-                        z_clip_changed = z_clip_controls(
+                        band_changed = z_clip_controls(
                             ui, &mut z_clip_enabled, &mut z_clip_lo, &mut z_clip_hi,
                             data_offset[2], height_range,
                         );
+                        // Nothing to rebuild here when the box moves: the 3D
+                        // view takes it as a shader uniform every frame.
+                        toggle_box_draw |= clip_box_controls(ui, &mut plan_box, data_offset, view_box, corridor_box, Some(box_draw)).draw;
                         ui.horizontal(|ui| {
                             ui.label("Background:");
                             let mut bg_egui = mq_to_egui(background);
@@ -6476,7 +6981,7 @@ async fn main() {
                     if let Some(kind) = ground_tool_controls(
                         ui, &mut app_mode, ground_lasso.len(), lasso_kind,
                         &mut classify_target, &mut classify_from, &mut ground_offset,
-                        max_class, &class_defs, class_vis.inverted().count() as usize, &ground_status,
+                        max_class, &class_defs, class_vis.inverted().count() as usize, clip.has_plan(), &ground_status,
                         class_op_count, &mut undo_class_op,
                         &mut apply_ground_lasso, &mut cancel_ground_lasso,
                     ) { start_ground_lasso = Some(kind); }
@@ -6510,7 +7015,7 @@ async fn main() {
             // against the full dataset range wastes most of the gradient on
             // levels that are no longer drawn. Route it through the existing
             // height-colour path rather than adding a parallel one.
-            if z_clip_changed {
+            if band_changed {
                 let (new_min, new_max) = if z_clip_enabled {
                     (z_clip_lo, z_clip_hi)
                 } else {
@@ -6587,7 +7092,7 @@ async fn main() {
                         picked_tile_point = pick_tile_point(mgr, &ray);
                         picked_layer_point = None;
                         let mpp_phys = ortho_scale * 2.0 / (view_rect.gl().3.max(1) as f32);
-                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, z_clip) {
+                        if let Some((t, lp)) = pick_layer_point(&layers, &view_proj, mx, my, view_rect, data_offset, mpp_phys, clip) {
                             let mpp = ortho_scale * 2.0 / view_rect.h.max(1.0);
                             let stands = picked_tile_point.and_then(|(ti, i)| mgr.loaded[ti].as_ref().map(|lt| Vec3::from(lt.positions[i])))
                                 .is_some_and(|p| cloud_pick_stands(p, t, &view_proj, mx, my, view_rect, mpp));
@@ -6866,6 +7371,12 @@ async fn main() {
         // away; drop the selection rather than let it address something else.
         editor.validate(&poly_files, &mut selected_poly);
 
+        // ---- Clip box draw tool: start / leave ----
+        if toggle_box_draw {
+            box_clicks.clear();
+            app_mode = if app_mode == AppMode::ClipBoxDraw { AppMode::View3D } else { AppMode::ClipBoxDraw };
+        }
+
         // ---- Plan-view ground tool: start / cancel / apply ----
         if let Some(kind) = start_ground_lasso {
             ground_lasso.clear();
@@ -6915,14 +7426,26 @@ async fn main() {
                 if lo > hi { (f64::MIN, f64::MAX) } else { (lo, hi) }
             };
 
+            // The clip box's plan rectangle, which bounds the op as the band
+            // does: nothing outside it could be seen.
+            let box_rect = plan_box.world_rect(data_offset);
             // What the outline can reach inside the band: its own bounds from
-            // above, its lines of sight cut by the band from anywhere else.
-            let ((bx0, by0), (bx1, by1)) =
+            // above, its lines of sight cut by the band from anywhere else —
+            // and never past the box.
+            let ((mut bx0, mut by0), (mut bx1, mut by1)) =
                 crate::classify::outline_xy_bounds(&polygon, view.as_ref(), z_lo, z_hi);
+            if let Some(((rx0, ry0), (rx1, ry1))) = box_rect.map(|r| r.bounds()) {
+                (bx0, by0, bx1, by1) = (bx0.max(rx0), by0.max(ry0), bx1.min(rx1), by1.min(ry1));
+            }
+            let misses_box = bx0 > bx1 || by0 > by1;
+            if misses_box {
+                ground_status = Some("The outline lies outside the clip box".to_string());
+            }
 
             // The inside lasso is a plain prism: no samples to gather and no
-            // plane to fit, so it cannot fail the way the ground tool can.
-            let region = match lasso_kind {
+            // plane to fit, so it cannot fail the way the ground tool can —
+            // only by missing the clip box, which leaves the outline to fix.
+            let region = if misses_box { None } else { match lasso_kind {
                 LassoKind::Inside => Some((
                     crate::classify::ClassRegion::Volume {
                         polygon: polygon.clone(),
@@ -6937,6 +7460,8 @@ async fn main() {
                     for st in &stages { st.collect_points_in_bbox((bx0, by0), (bx1, by1), z_lo, z_hi, &mut samples); }
                     for cs in &copc_stages { cs.collect_points_in_bbox((bx0, by0), (bx1, by1), z_lo, z_hi, &mut samples); }
                     if let Some(mgr) = tile_mgr.as_ref() { mgr.collect_points_in_bbox((bx0, by0), (bx1, by1), z_lo, z_hi, &mut samples); }
+                    // The ground is fitted to what can be seen.
+                    if let Some(r) = box_rect { samples.retain(|&(x, y, _)| r.contains(x, y)); }
 
                     match crate::classify::fit_ground_plane_in(&samples, &polygon, view.as_ref(), z_lo, z_hi) {
                         None => {
@@ -6961,7 +7486,7 @@ async fn main() {
                         )),
                     }
                 }
-            };
+            } };
 
             if let Some((region, fit)) = region {
                 let op = crate::classify::ClassOp::new(
@@ -6969,7 +7494,7 @@ async fn main() {
                     region,
                     classify_target,
                     op_from_mask(classify_from, class_vis),
-                );
+                ).with_clip(box_rect);
 
                 // One seq for every file the op lands in; see `next_class_seq`.
                 let seq = next_class_seq(&stages, &copc_stages);
@@ -7051,6 +7576,76 @@ async fn main() {
 mod tests {
     use super::*;
     use crate::classify::{ClassOp, ClassRegion};
+
+    #[test]
+    fn three_clicks_draw_the_box_on_either_side_of_the_first() {
+        // One side along east from (0, 0) to (10, 0), the opposite side 4 m
+        // north — clicked off the corner, which does not matter.
+        let p = PlanBox::from_clicks((0.0, 0.0), (10.0, 0.0), (3.0, 4.0)).unwrap();
+        assert_eq!((p.center, p.angle_deg, p.length, p.width), ([5.0, 2.0], 0.0, 10.0, 4.0));
+        // South of it instead: the box grows the other way.
+        let q = PlanBox::from_clicks((0.0, 0.0), (10.0, 0.0), (7.0, -4.0)).unwrap();
+        assert_eq!((q.center, q.width), ([5.0, -2.0], 4.0));
+        // Turned: the first side runs north-east.
+        let r = PlanBox::from_clicks((0.0, 0.0), (3.0, 3.0), (0.0, 2.0)).unwrap();
+        assert!((r.angle_deg - 45.0).abs() < 1e-4);
+        assert!((r.width - std::f32::consts::SQRT_2).abs() < 1e-4);
+        // The clicks become corners of the box in force.
+        let clip = current_clip(None, &p);
+        for c in [[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [0.0, 4.0]] {
+            assert!(clip.corners().iter().any(|k| (k[0] - c[0]).abs() < 1e-4 && (k[1] - c[1]).abs() < 1e-4), "{c:?}");
+        }
+        // A slip: no side, or no width.
+        assert!(PlanBox::from_clicks((1.0, 1.0), (1.0, 1.0), (5.0, 5.0)).is_none());
+        assert!(PlanBox::from_clicks((0.0, 0.0), (10.0, 0.0), (5.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn the_slice_reaches_as_far_as_the_box_lets_it() {
+        // A 4 m box at x 3..7, the section along x from 0 to 10, 0.5 m deep.
+        let p = PlanBox { enabled: true, center: [5.0, 0.0], angle_deg: 0.0, length: 4.0, width: 2.0 };
+        let clip = current_clip(None, &p);
+        let (a0, a1) = slice_in_box(&clip, (0.0, 0.0), (10.0, 0.0), 0.5).unwrap();
+        assert!((a0 - 3.0).abs() < 1e-4 && (a1 - 7.0).abs() < 1e-4, "{a0} {a1}");
+        // Turned 45°, the box's corner reaches further along than its side
+        // does at the line: the slice shows points out to the corner's reach
+        // within the corridor's depth.
+        let turned = PlanBox { angle_deg: 45.0, ..p };
+        let (b0, b1) = slice_in_box(&current_clip(None, &turned), (0.0, 0.0), (10.0, 0.0), 0.5).unwrap();
+        assert!(b0 < 5.0 && b1 > 5.0 && b1 - b0 > 0.0);
+        // The box beyond the section's end: clamped to it; off to the side: none.
+        let late = PlanBox { center: [10.0, 0.0], ..p };
+        assert!((slice_in_box(&current_clip(None, &late), (0.0, 0.0), (10.0, 0.0), 0.5).unwrap().1 - 10.0).abs() < 1e-4);
+        let aside = PlanBox { center: [5.0, 20.0], ..p };
+        assert!(slice_in_box(&current_clip(None, &aside), (0.0, 0.0), (10.0, 0.0), 0.5).is_none());
+    }
+
+    #[test]
+    fn the_clip_box_is_the_band_cut_by_the_plan_rectangle() {
+        let corridor = PlanBox::from_corridor((0.0, 0.0), (0.0, 20.0), 1.5).unwrap();
+        assert_eq!((corridor.center, corridor.length, corridor.width), ([0.0, 10.0], 20.0, 3.0));
+        let clip = current_clip(Some((2.0, 8.0)), &corridor);
+        assert!(clip.contains([1.4, 19.9, 5.0]));
+        assert!(!clip.contains([1.6, 10.0, 5.0]));
+        assert!(!clip.contains([0.0, 10.0, 9.0]));
+        // Off, the band alone; never set, the box has no say even if on.
+        let off = PlanBox { enabled: false, ..corridor };
+        assert_eq!(current_clip(Some((2.0, 8.0)), &off), ClipBox::band(2.0, 8.0));
+        let unset = PlanBox { enabled: true, ..PlanBox::default() };
+        assert_eq!(current_clip(None, &unset), ClipBox::OPEN);
+        assert!(off.world_rect([0.0; 3]).is_none() && unset.world_rect([0.0; 3]).is_none());
+        // An op records the box in world coordinates.
+        let r = corridor.world_rect([1000.0, 2000.0, 5.0]).unwrap();
+        assert_eq!((r.center, r.angle_deg, r.half), ((1000.0, 2010.0), 90.0, (10.0, 1.5)));
+        // Switched on before it was drawn, the box takes the view's.
+        let mut fresh = PlanBox::default();
+        fresh.enable(PlanBox::around_view(Vec3::new(3.0, 4.0, 0.0), Vec3::Y, 8.0));
+        assert_eq!((fresh.enabled, fresh.center, fresh.angle_deg, fresh.length), (true, [3.0, 4.0], 90.0, 8.0));
+        // And a box that was set keeps its place when switched back on.
+        let mut kept = off;
+        kept.enable(PlanBox::around_view(Vec3::ZERO, Vec3::X, 1.0));
+        assert_eq!(kept.center, corridor.center);
+    }
 
     /// Draw a rectangular lasso on screen through the same chain the tool uses
     /// — cursor ray, vertex on the view plane through the pivot, `view_axes`,

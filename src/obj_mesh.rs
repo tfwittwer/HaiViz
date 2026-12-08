@@ -3,7 +3,7 @@
 //! An OBJ is one mesh, read whole and drawn whole: there is no level of
 //! detail to stream, so it is uploaded once and drawn with the 3D Tiles mesh
 //! shader, which already does what it needs (texture or vertex colours,
-//! lighting, the height band).
+//! lighting, the clip box).
 //!
 //! What is read: `v` (with the `x y z r g b` vertex-colour extension), `vt`,
 //! `vn`, `f` (any polygon, fanned into triangles; negative indices), `mtllib`
@@ -26,7 +26,7 @@ use miniquad::*;
 use rayon::prelude::*;
 
 use crate::gltf_load::{self, CpuImage, CpuMesh, CpuPrimitive};
-use crate::raw_miniquad::ZClip;
+use crate::raw_miniquad::ClipBox;
 use crate::tiles3d::{self, ColourSource, GpuTile, Lighting};
 
 /// Which of an OBJ's two colourings is shown, when it has both.
@@ -538,7 +538,7 @@ impl ObjMesh {
         (self.world_lo, self.world_hi)
     }
 
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, light_dir: Vec3, lighting: Lighting, z_clip: ZClip) {
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, light_dir: Vec3, lighting: Lighting, clip: ClipBox) {
         if !self.visible {
             return;
         }
@@ -547,16 +547,16 @@ impl ObjMesh {
             ObjColour::VertexColours => ColourSource::Vertex,
         };
         ctx.apply_pipeline(&self.pipeline);
-        tiles3d::draw_prims(ctx, &self.tile.prims, view_proj, light_dir, lighting, z_clip, source);
+        tiles3d::draw_prims(ctx, &self.tile.prims, view_proj, light_dir, lighting, clip, source);
     }
 
     /// Point Info: how far along the viewer-space ray `o + t d` it first
-    /// meets the mesh, inside the height band.
-    pub fn pick(&self, o: Vec3, d: Vec3, z_clip: ZClip) -> Option<f32> {
+    /// meets the mesh, inside the clip box.
+    pub fn pick(&self, o: Vec3, d: Vec3, clip: ClipBox) -> Option<f32> {
         if !self.visible {
             return None;
         }
-        self.tile.pick.iter().filter_map(|m| m.ray(o, d, z_clip)).min_by(f32::total_cmp)
+        self.tile.pick.iter().filter_map(|m| m.ray(o, d, clip)).min_by(f32::total_cmp)
     }
 
     pub fn unload(self, ctx: &mut dyn RenderingBackend) {

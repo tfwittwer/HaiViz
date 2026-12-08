@@ -22,29 +22,187 @@
     /// Custom class definitions: id -> (label, [r,g,b])
     pub type ClassDefs = HashMap<u8, (String, [f32; 3])>;
 
-    /// Height band to draw, in viewer space (metres above the shared viewer
-    /// origin) — the same space as `Stage::positions[..][2]`. Points outside it
-    /// are culled in the vertex shader and skipped by section extraction and
-    /// picking, so a clipped point is not merely invisible: it cannot be
-    /// measured, inspected or lassoed either.
+    /// The part of the data to draw: a box turned about z, in viewer space
+    /// (metres from the shared viewer origin) — the same space as
+    /// `Stage::positions`. Its height is the height filter, its plan a
+    /// rectangle of any length, width and heading; either half can be left
+    /// open. Points outside it are culled in the vertex shader and skipped by
+    /// section extraction and picking, so a clipped point is not merely
+    /// invisible: it cannot be measured, inspected or lassoed either.
+    ///
+    /// One type for both halves because every site that honours one has to
+    /// honour the other: a section, a pick or a snap that knew only the band
+    /// would reach through the side of the box.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct ZClip {
-        pub min: f32,
-        pub max: f32,
+    pub struct ClipBox {
+        /// Height band.
+        pub z_min: f32,
+        pub z_max: f32,
+        /// Centre of the plan rectangle.
+        pub center: [f32; 2],
+        /// Unit vector along the rectangle's length; the width runs across it.
+        pub axis: [f32; 2],
+        /// Half the length and half the width.
+        pub half: [f32; 2],
     }
 
-    impl ZClip {
-        /// Draws everything. Finite rather than infinite so it survives the
-        /// trip through a `float` uniform on any GL ES implementation.
-        pub const OPEN: ZClip = ZClip { min: -1.0e9, max: 1.0e9 };
+    /// Stands in for "unbounded". Finite rather than infinite so it survives
+    /// the trip through a `float` uniform on any GL ES implementation.
+    const CLIP_OPEN: f32 = 1.0e9;
 
-        pub fn contains(&self, z: f32) -> bool {
-            z >= self.min && z <= self.max
+    impl ClipBox {
+        /// Draws everything.
+        pub const OPEN: ClipBox = ClipBox {
+            z_min: -CLIP_OPEN,
+            z_max: CLIP_OPEN,
+            center: [0.0, 0.0],
+            axis: [1.0, 0.0],
+            half: [CLIP_OPEN, CLIP_OPEN],
+        };
+
+        /// A height band alone, open in plan.
+        pub fn band(z_min: f32, z_max: f32) -> ClipBox {
+            ClipBox { z_min, z_max, ..ClipBox::OPEN }
+        }
+
+        /// The same height band, cut in plan to a rectangle around `center`
+        /// whose length runs at `angle` radians anticlockwise from +x.
+        pub fn with_plan(self, center: [f32; 2], angle: f32, half: [f32; 2]) -> ClipBox {
+            ClipBox { center, axis: [angle.cos(), angle.sin()], half, ..self }
+        }
+
+        /// Whether the plan rectangle restricts anything.
+        pub fn has_plan(&self) -> bool {
+            self.half[0] < CLIP_OPEN || self.half[1] < CLIP_OPEN
+        }
+
+        /// Whether the height band restricts anything.
+        pub fn has_band(&self) -> bool {
+            self.z_min > -CLIP_OPEN || self.z_max < CLIP_OPEN
+        }
+
+        /// The part of a plan polygon inside the box's rectangle
+        /// (Sutherland–Hodgman against its four sides). Empty when none is;
+        /// the polygon itself when the box has no plan.
+        pub fn clip_plan_polygon(&self, poly: &[[f32; 2]]) -> Vec<[f32; 2]> {
+            if !self.has_plan() { return poly.to_vec(); }
+            // Worked in the box's own frame, where its sides are axis lines.
+            let mut pts: Vec<[f32; 2]> = poly.iter().map(|p| self.local(p[0], p[1])).collect();
+            for (k, sign) in [(0, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0)] {
+                let lim = self.half[k];
+                let inside = |p: &[f32; 2]| sign * p[k] <= lim;
+                let mut out = Vec::with_capacity(pts.len() + 1);
+                for i in 0..pts.len() {
+                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                    if inside(&a) { out.push(a); }
+                    if inside(&a) != inside(&b) {
+                        let t = (sign * lim - a[k]) / (b[k] - a[k]);
+                        out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                    }
+                }
+                pts = out;
+                if pts.is_empty() { break; }
+            }
+            let [ax, ay] = self.axis;
+            let [cx, cy] = self.center;
+            pts.into_iter().map(|[u, v]| [cx + u * ax - v * ay, cy + u * ay + v * ax]).collect()
+        }
+
+        /// A point's coordinates along the box's length and across it,
+        /// from its centre.
+        pub fn local(&self, x: f32, y: f32) -> [f32; 2] {
+            let (dx, dy) = (x - self.center[0], y - self.center[1]);
+            let [ax, ay] = self.axis;
+            [dx * ax + dy * ay, dy * ax - dx * ay]
+        }
+
+        pub fn contains(&self, p: [f32; 3]) -> bool {
+            if p[2] < self.z_min || p[2] > self.z_max { return false; }
+            let [u, v] = self.local(p[0], p[1]);
+            u.abs() <= self.half[0] && v.abs() <= self.half[1]
+        }
+
+        /// True when nothing in the axis-aligned box `min`..`max` can be
+        /// inside — a separating-axis test on the world axes and the box's
+        /// own, so a turned box rejects what lies off its corners too. For
+        /// skipping chunks and COPC nodes wholesale.
+        pub fn misses_aabb(&self, min: &[f32; 3], max: &[f32; 3]) -> bool {
+            if max[2] < self.z_min || min[2] > self.z_max { return true; }
+            if !self.has_plan() { return false; }
+            let [ax, ay] = self.axis;
+            let [hl, hw] = self.half;
+            let [cx, cy] = self.center;
+            let ex = (hl * ax).abs() + (hw * ay).abs();
+            let ey = (hl * ay).abs() + (hw * ax).abs();
+            if max[0] < cx - ex || min[0] > cx + ex || max[1] < cy - ey || min[1] > cy + ey {
+                return true;
+            }
+            let (rx, ry) = ((max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5);
+            let [u, v] = self.local(min[0] + rx, min[1] + ry);
+            u.abs() > hl + rx * ax.abs() + ry * ay.abs() || v.abs() > hw + rx * ay.abs() + ry * ax.abs()
+        }
+
+        /// The four plan corners, counter-clockwise from the back right.
+        pub fn corners(&self) -> [[f32; 2]; 4] {
+            let [ax, ay] = self.axis;
+            let [hl, hw] = self.half;
+            let [cx, cy] = self.center;
+            [(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(s, t)| {
+                [cx + s * hl * ax - t * hw * ay, cy + s * hl * ay + t * hw * ax]
+            })
+        }
+
+        /// What the shaders take; see [`clip_glsl`].
+        pub fn uniforms(&self) -> ClipUniforms {
+            ClipUniforms {
+                clip_z: [self.z_min, self.z_max],
+                clip_center: self.center,
+                clip_axis: self.axis,
+                clip_half: self.half,
+            }
         }
     }
 
-    impl Default for ZClip {
-        fn default() -> Self { ZClip::OPEN }
+    impl Default for ClipBox {
+        fn default() -> Self { ClipBox::OPEN }
+    }
+
+    /// The clip box as a shader's uniforms, in the order [`clip_uniform_descs`]
+    /// declares them. Embedded whole in each pipeline's `Uniforms`, which
+    /// miniquad reads as packed floats: four `vec2`s need no padding.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct ClipUniforms {
+        pub clip_z: [f32; 2],
+        pub clip_center: [f32; 2],
+        pub clip_axis: [f32; 2],
+        pub clip_half: [f32; 2],
+    }
+
+    pub fn clip_uniform_descs() -> [UniformDesc; 4] {
+        ["clip_z", "clip_center", "clip_axis", "clip_half"]
+            .map(|n| UniformDesc::new(n, UniformType::Float2))
+    }
+
+    /// GLSL for the clip box: its uniforms and `outside_clip(p)`, the shader
+    /// twin of [`ClipBox::contains`]. A macro so it can be `concat!`ed into
+    /// each shader source; it goes after `#version` and any default precision.
+    #[macro_export]
+    macro_rules! clip_glsl {
+        () => {
+            r#"
+            uniform highp vec2 clip_z;
+            uniform highp vec2 clip_center;
+            uniform highp vec2 clip_axis;
+            uniform highp vec2 clip_half;
+
+            bool outside_clip(highp vec3 p) {
+                highp vec2 d = p.xy - clip_center;
+                highp vec2 l = vec2(dot(d, clip_axis), d.y * clip_axis.x - d.x * clip_axis.y);
+                return p.z < clip_z.x || p.z > clip_z.y || any(greaterThan(abs(l), clip_half));
+            }
+            "#
+        };
     }
 
     /// Which classification ids are shown.
@@ -53,10 +211,10 @@
     /// same kind of thing and get intersected when an op is made, so one
     /// representation keeps that a single `&`. See [`ClassMask`].
     ///
-    /// The [`ZClip`] doctrine applies verbatim, and this is the setting it was
+    /// The [`ClipBox`] doctrine applies verbatim, and this is the setting it was
     /// written for: a hidden class is not merely invisible — it cannot be
     /// measured, inspected, lassoed, sectioned, fitted to or snapped to
-    /// either. Every site that consults `z_clip` consults this too. That is
+    /// either. Every site that consults the clip box consults this too. That is
     /// what makes it the primary control over *what you snap to*: hide
     /// everything but ground and "lowest Z in radius" means the ground.
     ///
@@ -70,7 +228,7 @@
     /// GLSL ES 100 has no bit operations and no vertex-stage discard, so
     /// visibility rides in on a channel that cannot hold a real value: a
     /// negative red. The vertex shader spots it and pushes the point past the
-    /// far plane, the same trick `ZClip` already uses. The alternative was a
+    /// far plane, the same trick the clip box already uses. The alternative was a
     /// `vec4` colour, which costs 4 bytes per point on the GPU — about 17% of
     /// vertex memory — and touches `Vertex`, `build_chunks`,
     /// `upload_split_verts` and section extraction. This costs nothing and
@@ -354,8 +512,8 @@
         /// full `height_range()`; editable from the UI.
         pub color_h_min: f32,
         pub color_h_max: f32,
-        /// Height band to draw; see [`ZClip`].
-        pub z_clip: ZClip,
+        /// The part of the data to draw; see [`ClipBox`].
+        pub clip: ClipBox,
         /// Which classes are shown; see [`ClassVis`].
         pub class_vis: ClassVis,
         /// Field and range for the Extra-bytes colour mode; see `apply_extra_color`.
@@ -717,7 +875,7 @@
                 visible: true,
                 color_h_min: 0.0,
                 color_h_max: height_range,
-                z_clip: ZClip::OPEN,
+                clip: ClipBox::OPEN,
                 // Starts unfiltered; `apply_class_vis` pushes the live set on
                 // the next frame, which is also how a stage loaded while a
                 // filter is in force picks it up.
@@ -793,7 +951,7 @@
 
         /// Point-visibility test for every indexed query on this stage.
         ///
-        /// The `ZClip` doctrine — a clipped point cannot be measured, inspected
+        /// The `ClipBox` doctrine — a clipped point cannot be measured, inspected
         /// or lassoed either — reaches the snap queries here, and it is passed
         /// *into* the grid walk rather than applied to the result: a hidden
         /// point that is nearer than every visible one would otherwise win the
@@ -803,7 +961,7 @@
         #[allow(dead_code)]
         fn snap_filter(&self) -> impl Fn(u32) -> bool + '_ {
             move |i: u32| {
-                self.z_clip.contains(self.positions[i as usize][2])
+                self.clip.contains(self.positions[i as usize])
                     && self.class_vis.contains(effective_class(&self.cloud.points[i as usize]))
             }
         }
@@ -924,7 +1082,7 @@
                 let perp = rel_x * normal.0 + rel_y * normal.1;
 
                 if along >= 0.0 && along <= len && perp.abs() <= depth
-                    && self.z_clip.contains(pos[2])
+                    && self.clip.contains(*pos)
                     && self.class_vis.contains(effective_class(&self.cloud.points[i])) {
                     let p = &self.cloud.points[i];
                     h_min = h_min.min(pos[2]);
@@ -944,7 +1102,7 @@
             ctx.apply_bindings(&section.bindings);
             ctx.apply_uniforms(miniquad::UniformsSource::table(
                 &shader::Uniforms { mvp: *mvp, point_size, height_range: section.height_range,
-                    z_clip_min: ZClip::OPEN.min, z_clip_max: ZClip::OPEN.max },
+                    clip: ClipBox::OPEN.uniforms() },
             ));
             ctx.draw(0, section.num_points, 1);
         }
@@ -959,13 +1117,14 @@
 
             ctx.apply_pipeline(if depth_only { &self.depth_pipeline } else { &self.pipeline });
             for chunk in &self.chunks {
-                if aabb_outside_frustum(&planes, &chunk.aabb_min, &chunk.aabb_max) {
+                if aabb_outside_frustum(&planes, &chunk.aabb_min, &chunk.aabb_max)
+                    || self.clip.misses_aabb(&chunk.aabb_min, &chunk.aabb_max) {
                     continue;
                 }
                 ctx.apply_bindings(&chunk.bindings);
                 ctx.apply_uniforms(miniquad::UniformsSource::table(
                     &shader::Uniforms { mvp: *view_proj, point_size, height_range,
-                        z_clip_min: self.z_clip.min, z_clip_max: self.z_clip.max },
+                        clip: self.clip.uniforms() },
                 ));
                 ctx.draw(0, chunk.num_points, 1);
                 drawn += chunk.num_points;
@@ -1010,8 +1169,8 @@
         /// Height colour-bar bounds, relative to `global_min[2]`. See `Stage::color_h_min`.
         pub color_h_min: f32,
         pub color_h_max: f32,
-        /// Height band to draw; see [`ZClip`].
-        pub z_clip: ZClip,
+        /// The part of the data to draw; see [`ClipBox`].
+        pub clip: ClipBox,
         /// Which classes are shown; see [`ClassVis`].
         pub class_vis: ClassVis,
         /// Field and range for the Extra-bytes colour mode, resolved against
@@ -1136,7 +1295,7 @@
                 class_defs,
                 color_h_min: 0.0,
                 color_h_max: (global_max[2] - global_min[2]) as f32,
-                z_clip: ZClip::OPEN,
+                clip: ClipBox::OPEN,
                 class_vis: ClassVis::ALL,
                 extra_color: None,
             }
@@ -1239,13 +1398,14 @@
             for loaded in self.loaded.iter().flatten() {
                 total += loaded.total_points;
                 for chunk in &loaded.chunks {
-                    if aabb_outside_frustum(&planes, &chunk.aabb_min, &chunk.aabb_max) {
+                    if aabb_outside_frustum(&planes, &chunk.aabb_min, &chunk.aabb_max)
+                        || self.clip.misses_aabb(&chunk.aabb_min, &chunk.aabb_max) {
                         continue;
                     }
                     ctx.apply_bindings(&chunk.bindings);
                     ctx.apply_uniforms(miniquad::UniformsSource::table(
                         &shader::Uniforms { mvp: *view_proj, point_size, height_range,
-                        z_clip_min: self.z_clip.min, z_clip_max: self.z_clip.max },
+                        clip: self.clip.uniforms() },
                     ));
                     ctx.draw(0, chunk.num_points, 1);
                     drawn += chunk.num_points;
@@ -1311,13 +1471,13 @@
             let mut best: Option<(usize, RayHit)> = None;
             for (tile_idx, loaded) in self.loaded.iter().enumerate() {
                 let Some(lt) = loaded else { continue };
-                let z_clip = self.z_clip;
+                let clip = self.clip;
                 let class_vis = self.class_vis;
                 let positions = &lt.positions;
                 let points = &lt.cloud.points;
                 let hit = lt.index.nearest_ray(
                     positions, origin, dir, max_dist,
-                    move |i: u32| z_clip.contains(positions[i as usize][2])
+                    move |i: u32| clip.contains(positions[i as usize])
                         && class_vis.contains(effective_class(&points[i as usize])),
                 );
                 if let Some(h) = hit
@@ -1336,13 +1496,13 @@
             for loaded in self.loaded.iter().flatten() {
                 if !loaded.index.circle_overlaps(x, y, r) { continue; }
                 buf.clear();
-                let z_clip = self.z_clip;
+                let clip = self.clip;
                 let class_vis = self.class_vis;
                 let positions = &loaded.positions;
                 let points = &loaded.cloud.points;
                 loaded.index.points_in_radius(
                     positions, x, y, r,
-                    move |i: u32| z_clip.contains(positions[i as usize][2])
+                    move |i: u32| clip.contains(positions[i as usize])
                         && class_vis.contains(effective_class(&points[i as usize])),
                     &mut buf,
                 );
@@ -1356,7 +1516,7 @@
         /// Every visible point inside a viewer-space XY box, as edge-following
         /// samples. See `Stage::edge_samples`.
         pub fn edge_samples(&self, min: [f32; 2], max: [f32; 2], out: &mut Vec<Sample>) {
-            let (z_clip, class_vis) = (self.z_clip, self.class_vis);
+            let (clip, class_vis) = (self.clip, self.class_vis);
             for loaded in self.loaded.iter().flatten() {
                 if !loaded.index.box_overlaps(min, max) { continue; }
                 loaded.index.cells_in_box(min, max, |cell| {
@@ -1364,7 +1524,7 @@
                         let p = loaded.positions[i as usize];
                         let pt = &loaded.cloud.points[i as usize];
                         if p[0] < min[0] || p[0] > max[0] || p[1] < min[1] || p[1] > max[1]
-                            || !z_clip.contains(p[2]) || !class_vis.contains(effective_class(pt)) {
+                            || !clip.contains(p) || !class_vis.contains(effective_class(pt)) {
                             continue;
                         }
                         out.push(Sample { pos: p, intensity: pt.intensity, class: effective_class(pt) });
@@ -1443,7 +1603,7 @@
                     let perp = rel_x * normal.0 + rel_y * normal.1;
 
                     if along >= 0.0 && along <= len && perp.abs() <= depth
-                        && self.z_clip.contains(pos[2])
+                        && self.clip.contains(*pos)
                         && self.class_vis.contains(effective_class(&loaded.cloud.points[i])) {
                         let p = &loaded.cloud.points[i];
                         h_min = h_min.min(pos[2]);
@@ -1466,7 +1626,7 @@
             ctx.apply_bindings(&section.bindings);
             ctx.apply_uniforms(miniquad::UniformsSource::table(
                 &shader::Uniforms { mvp: *mvp, point_size, height_range: section.height_range,
-                    z_clip_min: ZClip::OPEN.min, z_clip_max: ZClip::OPEN.max },
+                    clip: ClipBox::OPEN.uniforms() },
             ));
             ctx.draw(0, section.num_points, 1);
         }
@@ -1937,8 +2097,8 @@
         /// Height colour-bar bounds, relative to `global_min[2]`. See `Stage::color_h_min`.
         pub color_h_min: f32,
         pub color_h_max: f32,
-        /// Height band to draw; see [`ZClip`].
-        pub z_clip: ZClip,
+        /// The part of the data to draw; see [`ClipBox`].
+        pub clip: ClipBox,
         /// Which classes are shown; see [`ClassVis`]. Applied in
         /// `ingest_node`, so a node arriving long after a class was switched
         /// off is coloured to match what is already on screen.
@@ -2047,6 +2207,30 @@
         let ymin = root_min_y + span * key.y as f64;
         let zmin = root_min_z + span * key.z as f64;
         (xmin, ymin, zmin, xmin + span, ymin + span, zmin + span)
+    }
+
+    /// Points all COPC files together may hold resident. Pinned corridor
+    /// nodes are loaded past it; see `CopcStage::pin_corridor`.
+    pub const COPC_POINT_BUDGET: i32 = 20_000_000;
+
+    /// Deepest octree level the LOD ever asks for.
+    pub const COPC_MAX_LEVEL: usize = 20;
+
+    /// The deepest level a plan clip box can be loaded to within `budget`
+    /// points, given what each level of the nodes in it holds (summed over
+    /// every file by `CopcStage::box_level_points`). A small box is then seen
+    /// at full density even zoomed out — which is the point of cutting one
+    /// for cleaning — while a large one stays at what the screen shows.
+    /// Levels are whole: a level that does not fit is not started.
+    pub fn box_depth(per_level: &[i64], budget: i64) -> i32 {
+        let mut total = 0i64;
+        let mut depth = -1;
+        for (l, &n) in per_level.iter().enumerate() {
+            total += n;
+            if total > budget { break; }
+            if n > 0 { depth = l as i32; }
+        }
+        depth
     }
 
     /// 2D separating-axis test between the section corridor (an oriented box:
@@ -2243,7 +2427,7 @@
                 max_class: 0,
                 color_h_min: 0.0,
                 color_h_max: (global_max[2] - global_min[2]) as f32,
-                z_clip: ZClip::OPEN,
+                clip: ClipBox::OPEN,
                 class_vis: ClassVis::ALL,
                 extra_fields,
                 extra_color: None,
@@ -2308,22 +2492,29 @@
             let by = end.1 as f64 + self.viewer_origin[1];
             let depth = depth as f64;
 
-            self.pinned.clear();
             self.pin_box = None;
+            let mut pinned = HashSet::new();
             let mut points: i64 = 0;
             for e in &self.entries {
+                // Only what the clip box lets into the slice is worth loading.
+                let (vmin, vmax) = self.viewer_aabb(e);
                 if corridor_meets_aabb_2d(
                     (ax, ay), (bx, by), depth,
                     (e.xmin, e.ymin), (e.xmax, e.ymax),
-                ) {
-                    self.pinned.insert(e.key);
+                ) && !self.clip.misses_aabb(&vmin, &vmax) {
+                    pinned.insert(e.key);
                     points += e.point_count as i64;
                 }
             }
-            info!(
-                "COPC {}: pinned {} nodes ({} points) for section corridor",
-                self.filepath, self.pinned.len(), points,
-            );
+            // Re-pinned on every frame a depth or box slider is dragged, so
+            // only a set that actually changed is worth a log line.
+            if pinned != self.pinned {
+                info!(
+                    "COPC {}: pinned {} nodes ({} points) for section corridor",
+                    self.filepath, pinned.len(), points,
+                );
+            }
+            self.pinned = pinned;
             (self.pinned.len(), points)
         }
 
@@ -2523,9 +2714,43 @@
             self.loaded_nodes.insert(key, CopcLoadedNode { chunks, positions, points: pts, total_points, index });
         }
 
+        /// A node's box in viewer space.
+        fn viewer_aabb(&self, e: &CopcEntry) -> ([f32; 3], [f32; 3]) {
+            let o = self.viewer_origin;
+            (
+                [(e.xmin - o[0]) as f32, (e.ymin - o[1]) as f32, (e.zmin - o[2]) as f32],
+                [(e.xmax - o[0]) as f32, (e.ymax - o[1]) as f32, (e.zmax - o[2]) as f32],
+            )
+        }
+
+        /// Points per octree level in the nodes that meet both the view and
+        /// the clip box's plan rectangle: what loading the box to each depth
+        /// would cost. All zero without a plan rectangle — a height band alone
+        /// spans the whole dataset, and loading that past what the screen can
+        /// show would only cost memory.
+        ///
+        /// Summed over every COPC file and handed to [`box_depth`], so that
+        /// files sharing a box share the budget by level rather than the
+        /// first one taking it all.
+        pub fn box_level_points(&self, view_proj: &glam::Mat4) -> [i64; COPC_MAX_LEVEL + 1] {
+            let mut per = [0i64; COPC_MAX_LEVEL + 1];
+            if !self.clip.has_plan() { return per; }
+            let planes = extract_frustum_planes(view_proj);
+            for e in &self.entries {
+                let Some(slot) = usize::try_from(e.key.l).ok().and_then(|l| per.get_mut(l)) else { continue };
+                let (vmin, vmax) = self.viewer_aabb(e);
+                if !aabb_outside_frustum(&planes, &vmin, &vmax) && !self.clip.misses_aabb(&vmin, &vmax) {
+                    *slot += e.point_count as i64;
+                }
+            }
+            per
+        }
+
         /// Called every frame. Drains completed results, then dispatches new requests.
         /// `already_loaded` is the total point count already loaded by all other stages
-        /// that share the same global point budget.
+        /// that share the same global point budget. `box_depth` is the level
+        /// the clip box may be loaded to; see [`box_depth`].
+        #[allow(clippy::too_many_arguments)]
         pub fn update_view(
             &mut self,
             ctx: &mut dyn RenderingBackend,
@@ -2534,8 +2759,8 @@
             screen_h: f32,
             color_mode: ColorMode,
             already_loaded: i32,
+            box_depth: i32,
         ) {
-            const GLOBAL_POINT_BUDGET: i32 = 20_000_000;
             // Detect view changes: cancel all queued loads and bump the generation so
             // any results that were already in-flight get discarded when they arrive.
             if *view_proj != self.prev_view_proj {
@@ -2572,23 +2797,19 @@
                  (self.spacing / mpp).log2().ceil() as i32
              } else {
                  0
-            }).clamp(0, 20);
+            }).clamp(0, COPC_MAX_LEVEL as i32);
             let planes = extract_frustum_planes(view_proj);
 
+            // Inside a plan box, as deep as the budget allows; see
+            // `box_level_points`. Nothing outside the box is wanted then.
+            let target_depth = target_depth.max(box_depth);
             let desired: HashSet<VoxelKey> = self.entries.iter()
                 .filter(|e| e.key.l <= target_depth)
                 .filter(|e| {
-                    let vmin = [
-                        (e.xmin - self.viewer_origin[0]) as f32,
-                        (e.ymin - self.viewer_origin[1]) as f32,
-                        (e.zmin - self.viewer_origin[2]) as f32,
-                    ];
-                    let vmax = [
-                        (e.xmax - self.viewer_origin[0]) as f32,
-                        (e.ymax - self.viewer_origin[1]) as f32,
-                        (e.zmax - self.viewer_origin[2]) as f32,
-                    ];
-                    !aabb_outside_frustum(&planes, &vmin, &vmax)
+                    let (vmin, vmax) = self.viewer_aabb(e);
+                    // Nothing outside the clip box is drawn, so none of the
+                    // point budget is spent loading it.
+                    !aabb_outside_frustum(&planes, &vmin, &vmax) && !self.clip.misses_aabb(&vmin, &vmax)
                 })
                 .map(|e| e.key)
                 .collect();
@@ -2636,7 +2857,7 @@
             }
 
             let budget = max_in_flight.saturating_sub(self.in_flight.len());
-            let points_remaining = GLOBAL_POINT_BUDGET - already_loaded - self.total_loaded_points();
+            let points_remaining = COPC_POINT_BUDGET - already_loaded - self.total_loaded_points();
             if view_settled && budget > 0 && points_remaining > 0 {
                 // Build a lookup from key → entry for centre-distance sorting.
                 let entry_map: HashMap<VoxelKey, &CopcEntry> =
@@ -2689,13 +2910,14 @@
             ctx.apply_pipeline(if depth_only { &self.depth_pipeline } else { &self.pipeline });
             for node in self.loaded_nodes.values() {
                 for chunk in &node.chunks {
-                    if aabb_outside_frustum(&planes, &chunk.aabb_min, &chunk.aabb_max) {
+                    if aabb_outside_frustum(&planes, &chunk.aabb_min, &chunk.aabb_max)
+                        || self.clip.misses_aabb(&chunk.aabb_min, &chunk.aabb_max) {
                         continue;
                     }
                     ctx.apply_bindings(&chunk.bindings);
                     ctx.apply_uniforms(miniquad::UniformsSource::table(
                         &shader::Uniforms { mvp: *view_proj, point_size, height_range,
-                        z_clip_min: self.z_clip.min, z_clip_max: self.z_clip.max },
+                        clip: self.clip.uniforms() },
                     ));
                     ctx.draw(0, chunk.num_points, 1);
                     drawn += chunk.num_points;
@@ -2747,13 +2969,13 @@
         ) -> Option<(RayHit, &Point)> {
             let mut best: Option<(RayHit, &Point)> = None;
             for node in self.loaded_nodes.values() {
-                let z_clip = self.z_clip;
+                let clip = self.clip;
                 let class_vis = self.class_vis;
                 let positions = &node.positions;
                 let points = &node.points;
                 let hit = node.index.nearest_ray(
                     positions, origin, dir, max_dist,
-                    move |i: u32| z_clip.contains(positions[i as usize][2])
+                    move |i: u32| clip.contains(positions[i as usize])
                         && class_vis.contains(effective_class(&points[i as usize])),
                 );
                 if let Some(h) = hit
@@ -2776,13 +2998,13 @@
             for node in self.loaded_nodes.values() {
                 if !node.index.circle_overlaps(x, y, r) { continue; }
                 buf.clear();
-                let z_clip = self.z_clip;
+                let clip = self.clip;
                 let class_vis = self.class_vis;
                 let positions = &node.positions;
                 let points = &node.points;
                 node.index.points_in_radius(
                     positions, x, y, r,
-                    move |i: u32| z_clip.contains(positions[i as usize][2])
+                    move |i: u32| clip.contains(positions[i as usize])
                         && class_vis.contains(effective_class(&points[i as usize])),
                     &mut buf,
                 );
@@ -2796,7 +3018,7 @@
         /// Every visible resident point inside a viewer-space XY box, as
         /// edge-following samples. See `Stage::edge_samples`.
         pub fn edge_samples(&self, min: [f32; 2], max: [f32; 2], out: &mut Vec<Sample>) {
-            let (z_clip, class_vis) = (self.z_clip, self.class_vis);
+            let (clip, class_vis) = (self.clip, self.class_vis);
             for node in self.loaded_nodes.values() {
                 if !node.index.box_overlaps(min, max) { continue; }
                 node.index.cells_in_box(min, max, |cell| {
@@ -2804,7 +3026,7 @@
                         let p = node.positions[i as usize];
                         let pt = &node.points[i as usize];
                         if p[0] < min[0] || p[0] > max[0] || p[1] < min[1] || p[1] > max[1]
-                            || !z_clip.contains(p[2]) || !class_vis.contains(effective_class(pt)) {
+                            || !clip.contains(p) || !class_vis.contains(effective_class(pt)) {
                             continue;
                         }
                         out.push(Sample { pos: p, intensity: pt.intensity, class: effective_class(pt) });
@@ -2968,7 +3190,7 @@
                     let along = rel_x * dir.0 + rel_y * dir.1;
                     let perp = rel_x * normal.0 + rel_y * normal.1;
                     if along >= 0.0 && along <= len && perp.abs() <= depth
-                        && self.z_clip.contains(pos[2])
+                        && self.clip.contains(*pos)
                         && self.class_vis.contains(effective_class(&node.points[i])) {
                         h_min = h_min.min(pos[2]);
                         h_max = h_max.max(pos[2]);
@@ -3014,7 +3236,7 @@
             ctx.apply_bindings(&section.bindings);
             ctx.apply_uniforms(miniquad::UniformsSource::table(
                 &shader::Uniforms { mvp: *mvp, point_size, height_range: section.height_range,
-                    z_clip_min: ZClip::OPEN.min, z_clip_max: ZClip::OPEN.max },
+                    clip: ClipBox::OPEN.uniforms() },
             ));
             ctx.draw(0, section.num_points, 1);
         }
@@ -3127,19 +3349,17 @@
     pub mod shader {
         use miniquad::*;
 
-        pub const VERTEX: &str = r#"#version 100
+        // The clip box is in the same space as pos. Points outside it are
+        // pushed past the far plane so the rasteriser drops them — GLSL ES 100
+        // has no vertex-stage discard, and culling here costs nothing per
+        // frame, where re-uploading filtered buffers would.
+        pub const VERTEX: &str = concat!("#version 100\n", crate::clip_glsl!(), r#"
             attribute vec3 pos;
             attribute vec3 color;
 
             uniform mat4 mvp;
             uniform float point_size;
             uniform float height_range;
-            // Height band to draw, in the same space as pos.z. Points outside
-            // it are pushed past the far plane so the rasteriser drops them —
-            // GLSL ES 100 has no vertex-stage discard, and culling here costs
-            // nothing per frame, where re-uploading filtered buffers would.
-            uniform float z_clip_min;
-            uniform float z_clip_max;
 
             varying lowp vec3 v_color;
             varying mediump float v_depth;
@@ -3148,8 +3368,8 @@
                 // A negative red is the sentinel a hidden class is coloured
                 // with (see HIDDEN_COLOR): no real colour can be negative, so
                 // no uniform and no extra attribute are needed to carry
-                // visibility. Culled the same way as the height band.
-                if (color.r < 0.0 || pos.z < z_clip_min || pos.z > z_clip_max) {
+                // visibility. Culled the same way as the clip box.
+                if (color.r < 0.0 || outside_clip(pos)) {
                     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                     gl_PointSize = 0.0;
                     v_color = color;
@@ -3164,7 +3384,7 @@
                 // differences between neighbors are large and EDL is visible.
                 mediump float t = (height_range > 0.0) ? (pos.z / height_range) : 0.5;
                 v_depth = t * 0.998 + 0.002;
-            }"#;
+            }"#);
 
         pub const FRAGMENT: &str = r#"#version 100
             varying lowp vec3 v_color;
@@ -3178,13 +3398,11 @@
             ShaderMeta {
                 images: vec![],
                 uniforms: UniformBlockLayout {
-                    uniforms: vec![
+                    uniforms: [
                         UniformDesc::new("mvp", UniformType::Mat4),
                         UniformDesc::new("point_size", UniformType::Float1),
                         UniformDesc::new("height_range", UniformType::Float1),
-                        UniformDesc::new("z_clip_min", UniformType::Float1),
-                        UniformDesc::new("z_clip_max", UniformType::Float1),
-                    ],
+                    ].into_iter().chain(super::clip_uniform_descs()).collect(),
                 },
             }
         }
@@ -3194,8 +3412,7 @@
             pub mvp: glam::Mat4,
             pub point_size: f32,
             pub height_range: f32,
-            pub z_clip_min: f32,
-            pub z_clip_max: f32,
+            pub clip: super::ClipUniforms,
         }
     }
 //}
@@ -3249,5 +3466,83 @@ mod class_file_tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(skipped, 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod clip_box_tests {
+    use super::*;
+
+    /// 45° from east, 20 m long, 4 m wide, around (10, 20), over 0–5 m.
+    fn turned() -> ClipBox {
+        ClipBox::band(0.0, 5.0).with_plan([10.0, 20.0], std::f32::consts::FRAC_PI_4, [10.0, 2.0])
+    }
+
+    #[test]
+    fn the_box_holds_what_lies_inside_its_turned_sides_and_band() {
+        let b = turned();
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        // Along the length, across it, and out of the band.
+        assert!(b.contains([10.0 + 9.0 * d, 20.0 + 9.0 * d, 1.0]));
+        assert!(!b.contains([10.0 + 11.0 * d, 20.0 + 11.0 * d, 1.0]));
+        assert!(b.contains([10.0 - 1.5 * d, 20.0 + 1.5 * d, 1.0]));
+        assert!(!b.contains([10.0 - 2.5 * d, 20.0 + 2.5 * d, 1.0]));
+        assert!(!b.contains([10.0, 20.0, 5.5]));
+        // Every corner lies on the box's edge.
+        for [x, y] in b.corners() {
+            let [u, v] = b.local(x, y);
+            assert!((u.abs() - 10.0).abs() < 1e-4 && (v.abs() - 2.0).abs() < 1e-4, "({u}, {v})");
+        }
+        assert!(b.has_plan() && !ClipBox::band(0.0, 1.0).has_plan());
+        assert!(ClipBox::OPEN.contains([1.0e6, -1.0e6, 1.0e5]));
+    }
+
+    #[test]
+    fn a_box_streams_as_deep_as_the_budget_allows() {
+        // Points inside the box per octree level: the budget takes whole
+        // levels from the top, and a level that would overrun it is left out.
+        assert_eq!(box_depth(&[1_000, 8_000, 64_000, 512_000], 100_000), 2);
+        assert_eq!(box_depth(&[1_000, 8_000, 64_000, 512_000], 10_000_000), 3);
+        // Even the root over budget: no say over the depth.
+        assert_eq!(box_depth(&[200_000, 0], 100_000), -1);
+        // Levels the box holds nothing on do not count as reached.
+        assert_eq!(box_depth(&[1_000, 2_000, 0, 0], 100_000), 1);
+        // No box: nothing counted, no say.
+        assert_eq!(box_depth(&[0; COPC_MAX_LEVEL + 1], COPC_POINT_BUDGET as i64), -1);
+    }
+
+    #[test]
+    fn a_turned_box_cuts_a_plan_polygon_to_its_sides() {
+        // 4 × 2 box at the origin, turned 90°: it spans x ±1, y ±2.
+        let b = ClipBox::OPEN.with_plan([0.0, 0.0], std::f32::consts::FRAC_PI_2, [2.0, 1.0]);
+        let strip = [[-5.0, -0.5], [5.0, -0.5], [5.0, 0.5], [-5.0, 0.5]];
+        let cut = b.clip_plan_polygon(&strip);
+        let span = |k: usize| cut.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let (x0, x1) = span(0);
+        let (y0, y1) = span(1);
+        assert!(near(x0, -1.0) && near(x1, 1.0), "{x0} {x1}");
+        assert!(near(y0, -0.5) && near(y1, 0.5), "{y0} {y1}");
+        // Wholly outside: nothing; no plan: untouched.
+        assert!(b.clip_plan_polygon(&[[3.0, 3.0], [4.0, 3.0], [4.0, 4.0]]).is_empty());
+        assert_eq!(ClipBox::band(0.0, 1.0).clip_plan_polygon(&strip), strip.to_vec());
+        assert!(ClipBox::band(0.0, 1.0).has_band() && !ClipBox::OPEN.has_band());
+    }
+
+    #[test]
+    fn a_chunk_off_a_turned_corner_is_skipped() {
+        let b = turned();
+        // Inside the box's own axis-aligned bounds, beside its middle: only
+        // the box's axes separate it.
+        assert!(b.misses_aabb(&[14.0, 13.0, 0.0], &[16.0, 15.0, 1.0]));
+        // Over the centre, and straddling an end.
+        assert!(!b.misses_aabb(&[9.0, 19.0, 0.0], &[11.0, 21.0, 1.0]));
+        assert!(!b.misses_aabb(&[16.0, 26.0, 0.0], &[18.0, 28.0, 1.0]));
+        // Clear of the bounds altogether, and above the band.
+        assert!(b.misses_aabb(&[30.0, 30.0, 0.0], &[31.0, 31.0, 1.0]));
+        assert!(b.misses_aabb(&[9.0, 19.0, 6.0], &[11.0, 21.0, 7.0]));
+        // A box open in plan only ever cuts by height.
+        assert!(!ClipBox::band(0.0, 5.0).misses_aabb(&[1.0e5, 1.0e5, 0.0], &[1.0e5 + 1.0, 1.0e5 + 1.0, 1.0]));
+        assert!(!ClipBox::OPEN.misses_aabb(&[0.0; 3], &[1.0; 3]));
     }
 }

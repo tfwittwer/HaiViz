@@ -109,7 +109,8 @@ cargo run --release -- /path/to/splats.ply
 All are layers beside the point clouds, in any loading mode: open them with
 **Open tileset / mesh / splats…** in the **Meshes & splats** section, **Open file…**,
 drag & drop or `PATH`, and they land in the clouds' coordinate frame. They are
-depth-tested against the points both ways, cut by the **Height filter**, and
+depth-tested against the points both ways, cut by the **Height filter** and the
+**Clip box**, and
 framed by **Zoom All**. **Point Info** reads coordinates off them (below);
 Measure, snapping, sections, classification and export work on the points
 alone.
@@ -117,8 +118,8 @@ alone.
 **Point Info** on a mesh gives the point where the line of sight meets its
 surface; on splats, where the splats along it reach half opacity together
 (their median depth, the usual way to give a splat scene a surface). Both
-follow what is drawn: the detail on screen, the **Height filter**, **Crop
-floaters**, hidden layers. Where a cloud point is under the cursor and not
+follow what is drawn: the detail on screen, the **Height filter** and **Clip
+box**, **Crop floaters**, hidden layers. Where a cloud point is under the cursor and not
 behind that surface, the cloud point is shown instead, with its attributes;
 hide the cloud to read the layer. Point content in tilesets (`pnts`) is not
 picked. Picking keeps a copy of the meshes' triangles and of the splats in
@@ -208,7 +209,8 @@ SuperSplat's compressed PLY is not read yet.
 Everything lives in one panel docked to the left of the window, with
 collapsible sections:
 
-- **Controls** — camera, colouring, height filter, cross sections, measure;
+- **Controls** — camera, colouring, height filter and clip box, cross sections,
+  measure;
 - **Meshes & splats** — 3D Tiles (meshes and points), OBJ meshes and
   Gaussian splats, with their detail, budget and lighting;
 - **Classes** — labels, colours and visibility per class, and the class
@@ -310,6 +312,57 @@ The band applies everywhere, not just to the display:
 **Full range** resets it to the whole dataset. The filter is a view setting — it
 does not affect what an export writes. Use the **Omit classes** list for that.
 
+## Clip box
+
+The height filter cuts the cloud in height only. Tick **Clip box**, below it, to
+cut it in plan as well: to a rectangle of any length, width and heading, so that
+one wing of one storey, a single platform under a canopy or the deck of a bridge
+skewed across the road beneath can be isolated and worked on alone. The box's
+height **is** the height filter — tick that too to close the box at the top and
+bottom; without it the box is open upwards and downwards.
+
+Three ways to place it:
+
+- **Draw** (or `X`) in the 3D view: click both ends of one side, then anywhere
+  on the opposite side. The first two clicks set the heading — click along a
+  wall, a rail or a kerb and the box lines up with it. Any camera angle works;
+  from an oblique view the clicks land at the height filter's mid-height. While
+  you draw, a box already in force is lifted, so you can see where you are
+  clicking. `Backspace` takes back a corner, `Esc` drops the corners and then
+  leaves the tool.
+- **From section**, once a cross section has been cut: the box becomes the
+  section's corridor, its length the section line and its width twice the depth.
+- By numbers: **Centre E / N** (absolute coordinates, as Point Info reports
+  them), **Length**, **Width** and **Rotation**, in degrees anticlockwise from
+  east. Drag them to slide, turn or stretch the box, or type a value.
+
+Ticking **Clip box** before one was drawn puts a box over the middle of the
+view, square to the screen. `Shift` + `X` switches the box off and on again —
+to look at what is around it and come back to the same box.
+
+The box applies everywhere the height filter does, and to everything the filter
+does:
+
+- points, meshes and splats outside it are not drawn,
+- they are excluded from cross sections, and the section view re-cuts when the
+  box changes,
+- they cannot be picked by **Measure** or **Point Info**, snapped to, traced by
+  edge following, or reached by the classification lassos,
+- a COPC file streams only the octree nodes that reach into the box, and
+  streams them as deep as the point budget (20 million points) allows rather
+  than as deep as the zoom asks for: a box small enough to fit in the budget
+  is shown at full resolution even from a distance. The status line then reads
+  *LOD n in the box*.
+
+While the box is on, it is outlined in cyan in the 3D view, and the
+classification controls say that the lassos reach only inside it. In the
+section view, cyan lines mark where the slice stops because of the box rather
+than the section line (labelled with their distance along it), and where the
+height filter's band cuts it at the top and bottom. Like the
+height filter it is a view setting: it does not affect what an export writes,
+except through the classification ops drawn while it was on (see
+[How edits are stored](#how-edits-are-stored)).
+
 ## Class visibility
 
 Each row of the **Classes** section has a checkbox. Clear it and that class is
@@ -348,13 +401,21 @@ Cross sections cut a vertical slice through the cloud along a line you draw:
 
 1. Click **Cross Section** in the control panel.
 2. Click the **start** point, then the **end** point of the section line.
-3. **Scroll** to adjust the section **depth** (the corridor half-width around the
-   line), then click to confirm.
+3. Set the section **depth** — the corridor's half-width either side of the
+   line — then click to confirm. Scroll for coarse steps of a fifth, or use
+   the **Section depth** slider in the panel. The slider is logarithmic, so it
+   gets near quickly at any scale, from 1 cm to 500 m; drag its number for the
+   fine adjustment (a fifth of a percent per pixel — a millimetre at half a
+   metre), or type the value.
 
 You then drop into the 2D **section view**, looking straight at the slice.
 There you can:
 
-- **scroll** to zoom the section,
+- **scroll** to zoom the section (only points inside the height filter and the
+  [clip box](#clip-box) are cut into the slice),
+- change the **Section depth** with its slider or number, which re-cuts the
+  slice; while a COPC corridor is held at full resolution the newly reached
+  nodes stream in first,
 - **Measure** distances between two clicked points (with slope readout),
 - click **Point Info** and then a point to inspect its attributes; the
   **Copy** buttons beside the coordinate and GPS time readouts put those
@@ -468,7 +529,7 @@ under the ground. The default is the **5th** and **95th** percentile, both
 adjustable; setting one to 0 or 100 gives the raw behaviour back.
 
 **Class visibility is what makes this precise.** Every snap query honours the
-height band and the hidden classes, so hiding everything but ground makes "low
+height band, the clip box and the hidden classes, so hiding everything but ground makes "low
 Z in radius" mean the ground, and showing only class 6 makes it mean the
 building. See [Class visibility](#class-visibility).
 
@@ -663,6 +724,10 @@ looking straight at a slice of the cloud.
 4. Click around the points you want. **Backspace** removes the last vertex,
    **Enter** or **Apply** commits, **Esc** cancels.
 
+The lasso takes only what the slice shows: a lasso drawn past the top or bottom
+of the height filter, or a corridor that runs out of the clip box, does not
+reach the points cut away there. The band and box are recorded into the op.
+
 ### Ground lasso (3D view)
 
 The second classification tool works in the 3D view, and is aimed at clearing
@@ -677,15 +742,15 @@ roof, furniture on a floor.
 
 **What an outline selects.** The 3D camera is orthographic, so an outline drawn
 on screen is a prism: the outline swept straight into the screen through the
-whole depth of the scene, bounded only by the height filter. Everything that
-projects inside it is a candidate — **including points hidden behind what you
-can see**. From straight above, that is a column over the footprint; from an
-angle it is a slanted prism, which is what lets you outline a hedge or a façade
-from the side. The height filter and class visibility are how to keep what lies
-behind out of it.
+whole depth of the scene, bounded only by the height filter and the clip box.
+Everything that projects inside it is a candidate — **including points hidden
+behind what you can see**. From straight above, that is a column over the
+footprint; from an angle it is a slanted prism, which is what lets you outline a
+hedge or a façade from the side. The height filter, the clip box and class
+visibility are how to keep what lies behind out of it.
 
-The inside lasso takes everything in the prism within the height filter, ground
-included. The above-ground lasso fits the ground first:
+The inside lasso takes everything in the prism within the height filter and the
+clip box, ground included. The above-ground lasso fits the ground first:
 
 haiviz fits a ground plane inside the outline and assigns your class to every
 point standing more than the offset above it. The fit uses the *lowest* point in
@@ -696,10 +761,10 @@ sitting far off the plane, in both directions: vegetation the grid never saw
 under, and noise below the surface, which matters precisely because the fit
 takes minima.
 
-The **height filter** bounds the tool. Only points inside the band are fitted or
-classified, and the band in force is recorded into the operation, so a building
-over a basement can be worked one level at a time. With no filter set, the
-cloud's own extent is recorded.
+The **height filter** and the **clip box** bound the tool. Only points inside
+them are fitted or classified, and the band and box in force are recorded into
+the operation, so a building over a basement can be worked one level and one
+wing at a time. With no filter set, the cloud's own extent is recorded.
 
 After applying, the status line reports the fit's RMS residual and slope — worth
 a glance. A large RMS on ground you expect to be flat means the plane did not
@@ -725,7 +790,12 @@ remainder unclassified. Expect the slice to get visibly denser at this point.
 Ordinary cross sections do **not** force-load. 
 
 A corridor is capped at 60 million points. Past that the lasso is refused
-rather than loaded; shorten the section line or reduce the depth.
+rather than loaded; shorten the section line or reduce the depth. Only nodes
+inside the [clip box](#clip-box) are loaded, so a box and a height band make a
+long corridor through a tall dataset fit. Widening the depth or the box while
+the corridor is held re-loads what it now reaches; a depth that would take it
+past the cap is refused and the old depth kept, and a box that would is
+honoured but releases the corridor, ending the lasso or digitising.
 
 ### How edits are stored
 
@@ -771,6 +841,26 @@ A ground or inside lasso drawn from straight above is written as it always was,
 a `gop` or `vop` line holding the footprint. One drawn from any other angle
 records the view plane it was drawn in, as a `gvop` or `vvop` line — new in
 sidecar v3, and skipped with a warning by older versions.
+
+The clip box is frozen into an op the same way, and for the same reason. An op
+drawn while the box was on ends in its plan rectangle — centre, heading in
+degrees anticlockwise from east, half length, half width:
+
+```
+vop;12;*;7;3.5;9.75;155010,453080;155030,453080;155030,453095;box=155020.5,453087.25,30,12,4
+```
+
+A section lasso drawn while the height filter was on also records the band, as
+`z=bottom,top` (the other kinds always had a place for it):
+
+```
+op;13;*;7;155000;453080;155040;453080;2;10,4;30,4;30,12;10,12;z=5.5,11;box=155020.5,453087.25,30,12,4
+```
+
+Both fields are new in sidecar v4 and appear only on ops drawn with a box or,
+in a section, a band — a session that used neither writes the lines it always
+did. Older versions skip the lines that carry them, with a warning: applying
+such an op without its box would reclassify points that were never on screen.
 
 **Undo last op**, in the classification controls of both the 3D view and the
 section view, removes the most recent op — whichever view it was drawn in — and
@@ -853,6 +943,8 @@ If no `classes.txt` is present, built-in default labels and colours are used.
 | `V` | Start / cancel the inside lasso |
 | `P` | Start / cancel digitising |
 | `M` | Start / stop editing lines |
+| `X` | Start / cancel drawing the clip box |
+| `Shift` + `X` | Switch the clip box off / on |
 | `T` `F` `B` `L` `R` | Top / front / back / left / right view |
 | `Esc` | Cancel current pick / measure / section action |
 
@@ -886,13 +978,22 @@ If no `classes.txt` is present, built-in default labels and colours are used.
 | `Ctrl` + `Z` | Undo the last change |
 | `Esc` | Cancel the drag; clear the selection; leave editing |
 
+**Drawing the clip box** (`X`, or **Draw** beside **Clip box**)
+
+| Input | Action |
+|-------|--------|
+| Left-click ×2 | Both ends of one side — sets the heading |
+| Left-click | Anywhere on the opposite side — sets the width, and finishes |
+| `Backspace` | Take back the last corner |
+| `Esc` | Drop the corners; again to leave the tool |
+
 **Building a cross section** (start from the **Cross Section** button)
 
 | Step | Input |
 |------|-------|
 | Pick start point | Left-click |
 | Pick end point | Left-click |
-| Adjust corridor depth | Mouse wheel |
+| Adjust corridor depth | Mouse wheel, or the **Section depth** slider / number |
 | Confirm | Left-click |
 
 **Section (2D) view**
@@ -900,6 +1001,7 @@ If no `classes.txt` is present, built-in default labels and colours are used.
 | Input | Action |
 |-------|--------|
 | Mouse wheel | Zoom the slice (scrolls the panel when over it) |
+| **Section depth** slider / number | Change the corridor depth and re-cut |
 | `O` | Start the classification lasso |
 | `P` | Start / cancel digitising in the slice (keys as in 3D) |
 | **Measure** → click ×2 | Distance + slope between two points |
@@ -945,7 +1047,8 @@ Both take the frontmost point under the cursor — the first along the line of
 sight, in the thinnest tube around it that holds a point, out to 16 pixels —
 so from an oblique view they land on the surface pointed at, not on a point
 behind it seen through a gap. Hidden classes and points outside the
-**Height filter** are passed over. Point Info also reads meshes and splats;
+**Height filter** or the **Clip box** are passed over. Point Info also reads
+meshes and splats;
 see [Meshes and splats](#meshes-and-splats).
 
 ## License

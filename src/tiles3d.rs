@@ -42,7 +42,7 @@ use miniquad::*;
 use serde_json::Value;
 
 use crate::gltf_load::{self, CpuMesh};
-use crate::raw_miniquad::{ZClip, aabb_outside_frustum, extract_frustum_planes};
+use crate::raw_miniquad::{ClipBox, aabb_outside_frustum, extract_frustum_planes};
 use crate::splats::{self, SplatAtlas, SplatTexels};
 
 /// What a tile holds. Each kind has its own detail threshold, since a
@@ -203,10 +203,10 @@ impl PickMesh {
     }
 
     /// How far along the ray `o + t d` it first meets a triangle, either
-    /// side, at a height inside the band — the mesh is cut there, so the
-    /// ray goes on through. Möller–Trumbore, over every triangle: a click
+    /// side, inside the clip box — the mesh is cut there, so the ray goes
+    /// on through. Möller–Trumbore, over every triangle: a click
     /// can afford it, and big meshes are split across threads.
-    pub(crate) fn ray(&self, o: Vec3, d: Vec3, z_clip: ZClip) -> Option<f32> {
+    pub(crate) fn ray(&self, o: Vec3, d: Vec3, clip: ClipBox) -> Option<f32> {
         if self.indices.is_empty() || !ray_hits_box(o, d, self.lo, self.hi) {
             return None;
         }
@@ -232,7 +232,7 @@ impl PickMesh {
                 return None;
             }
             let t = e2.dot(r) * inv;
-            (t > 0.0 && z_clip.contains(o.z + t * d.z)).then_some(t)
+            (t > 0.0 && clip.contains((o + t * d).to_array())).then_some(t)
         };
         let nearest = |tris: &[u32]| tris.chunks_exact(3).filter_map(hit).min_by(f32::total_cmp);
         if self.indices.len() < 3 * 65536 {
@@ -1121,20 +1121,20 @@ impl Tileset {
         }
     }
 
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, light_dir: glam::Vec3, lighting: Lighting, z_clip: ZClip) {
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, light_dir: glam::Vec3, lighting: Lighting, clip: ClipBox) {
         if !self.visible || self.render.is_empty() {
             return;
         }
         ctx.apply_pipeline(&self.pipeline);
         for &i in &self.render {
             let State::Loaded(tile) = &self.nodes[i].state else { continue };
-            draw_prims(ctx, &tile.prims, view_proj, light_dir, lighting, z_clip, ColourSource::Both);
+            draw_prims(ctx, &tile.prims, view_proj, light_dir, lighting, clip, ColourSource::Both);
         }
     }
 
     /// Draw the point content selected this frame, inside the cloud's point
     /// pass. `depth_only` is EDL's depth replay, as for the clouds.
-    pub fn draw_points(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, point_size: f32, z_clip: ZClip, depth_only: bool) {
+    pub fn draw_points(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, point_size: f32, clip: ClipBox, depth_only: bool) {
         let Some((iota, _)) = self.iota else { return };
         if !self.visible || self.render.is_empty() {
             return;
@@ -1150,8 +1150,7 @@ impl Tileset {
             point_size,
             depth_z0,
             depth_range,
-            z_clip_min: z_clip.min,
-            z_clip_max: z_clip.max,
+            clip: clip.uniforms(),
         }));
         for &i in &self.render {
             let State::Loaded(tile) = &self.nodes[i].state else { continue };
@@ -1164,11 +1163,11 @@ impl Tileset {
 
     /// Draw the splats of the tiles on screen, blended over everything drawn
     /// so far. `viewport` is the view's size in physical pixels.
-    pub fn draw_splats(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), z_clip: ZClip) {
+    pub fn draw_splats(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox) {
         if let Some(atlas) = &self.atlas
             && self.visible
         {
-            atlas.draw(ctx, view_proj, viewport, z_clip);
+            atlas.draw(ctx, view_proj, viewport, clip);
         }
     }
 
@@ -1177,7 +1176,7 @@ impl Tileset {
     /// which. Splats are met where the ones along the ray reach half opacity
     /// together ([`splats::median_depth`]); `mpp` is metres per physical
     /// pixel, for their screen-space blur. Point content is not searched.
-    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip) -> Option<(f32, &'static str)> {
+    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, clip: ClipBox) -> Option<(f32, &'static str)> {
         if !self.visible {
             return None;
         }
@@ -1188,7 +1187,7 @@ impl Tileset {
             let State::Loaded(tile) = &n.state else { continue };
             if !tile.pick.is_empty() && ray_hits_box(o, d, Vec3::from(n.lo), Vec3::from(n.hi)) {
                 for m in &tile.pick {
-                    if let Some(t) = m.ray(o, d, z_clip)
+                    if let Some(t) = m.ray(o, d, clip)
                         && best.is_none_or(|b| t < b.0)
                     {
                         best = Some((t, "mesh"));
@@ -1196,7 +1195,7 @@ impl Tileset {
                 }
             }
             if let Some((sp, _)) = &tile.splats {
-                splats::ray_candidates(sp, o, d, mpp, z_clip, None, &mut cands);
+                splats::ray_candidates(sp, o, d, mpp, clip, None, &mut cands);
             }
         }
         if let Some(t) = splats::median_depth(&mut cands)
@@ -1303,7 +1302,7 @@ pub(crate) fn draw_prims(
     view_proj: &glam::Mat4,
     light_dir: glam::Vec3,
     lighting: Lighting,
-    z_clip: ZClip,
+    clip: ClipBox,
     source: ColourSource,
 ) {
     for p in prims {
@@ -1325,8 +1324,7 @@ pub(crate) fn draw_prims(
             light_dir: light_dir.to_array(),
             lit: if lit { 1.0 } else { 0.0 },
             alpha_cutoff: p.alpha_cutoff,
-            z_clip_min: z_clip.min,
-            z_clip_max: z_clip.max,
+            clip: clip.uniforms(),
             tex_mix,
             vc_mix,
         }));
@@ -1390,7 +1388,7 @@ fn point_pipeline(ctx: &mut dyn RenderingBackend, depth_only: bool) -> Pipeline 
 mod point_shader {
     use miniquad::*;
 
-    pub const VERTEX: &str = r#"#version 100
+    pub const VERTEX: &str = concat!("#version 100\n", crate::clip_glsl!(), r#"
         attribute vec3 pos;
         attribute vec4 color;
 
@@ -1398,14 +1396,12 @@ mod point_shader {
         uniform float point_size;
         uniform float depth_z0;
         uniform float depth_range;
-        uniform float z_clip_min;
-        uniform float z_clip_max;
 
         varying lowp vec3 v_color;
         varying mediump float v_depth;
 
         void main() {
-            if (pos.z < z_clip_min || pos.z > z_clip_max) {
+            if (outside_clip(pos)) {
                 gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                 gl_PointSize = 0.0;
                 v_color = vec3(0.0);
@@ -1418,7 +1414,7 @@ mod point_shader {
             v_color = color.rgb / 255.0;
             mediump float t = (depth_range > 0.0) ? clamp((pos.z - depth_z0) / depth_range, 0.0, 1.0) : 0.5;
             v_depth = t * 0.998 + 0.002;
-        }"#;
+        }"#);
 
     pub const FRAGMENT: &str = r#"#version 100
         varying lowp vec3 v_color;
@@ -1432,14 +1428,12 @@ mod point_shader {
         ShaderMeta {
             images: vec![],
             uniforms: UniformBlockLayout {
-                uniforms: vec![
+                uniforms: [
                     UniformDesc::new("mvp", UniformType::Mat4),
                     UniformDesc::new("point_size", UniformType::Float1),
                     UniformDesc::new("depth_z0", UniformType::Float1),
                     UniformDesc::new("depth_range", UniformType::Float1),
-                    UniformDesc::new("z_clip_min", UniformType::Float1),
-                    UniformDesc::new("z_clip_max", UniformType::Float1),
-                ],
+                ].into_iter().chain(crate::raw_miniquad::clip_uniform_descs()).collect(),
             },
         }
     }
@@ -1450,8 +1444,7 @@ mod point_shader {
         pub point_size: f32,
         pub depth_z0: f32,
         pub depth_range: f32,
-        pub z_clip_min: f32,
-        pub z_clip_max: f32,
+        pub clip: crate::raw_miniquad::ClipUniforms,
     }
 }
 
@@ -1473,57 +1466,56 @@ mod mesh_shader {
         varying lowp vec4 v_color;
         varying highp vec2 v_uv;
         varying mediump float v_shade;
-        varying highp float v_z;
+        varying highp vec3 v_pos;
 
         void main() {
             gl_Position = mvp * vec4(pos, 1.0);
             // Byte attributes arrive unnormalised.
             v_color = mix(vec4(1.0), color / 255.0, vc_mix) * base_color;
             v_uv = uv;
-            v_z = pos.z;
+            v_pos = pos;
             // Two-sided: the side facing away from the light is as lit as the
             // side facing it, since winding cannot be relied on.
             mediump float d = abs(dot(normal, light_dir));
             v_shade = mix(1.0, 0.35 + 0.65 * d, lit);
         }"#;
 
-    pub const FRAGMENT: &str = r#"#version 100
-        precision mediump float;
+    pub const FRAGMENT: &str = concat!("#version 100\nprecision mediump float;\n", crate::clip_glsl!(), r#"
         uniform sampler2D tex;
         uniform float alpha_cutoff;
-        uniform float z_clip_min;
-        uniform float z_clip_max;
         uniform float tex_mix;
 
         varying lowp vec4 v_color;
         varying highp vec2 v_uv;
         varying mediump float v_shade;
-        varying highp float v_z;
+        varying highp vec3 v_pos;
 
         void main() {
-            // The height band cuts meshes as it culls points, so a storey can
+            // The clip box cuts meshes as it culls points, so a storey can
             // be looked into the same way in both.
-            if (v_z < z_clip_min || v_z > z_clip_max) discard;
+            if (outside_clip(v_pos)) discard;
             vec4 c = mix(vec4(1.0), texture2D(tex, v_uv), tex_mix) * v_color;
             if (c.a < alpha_cutoff) discard;
             gl_FragColor = vec4(c.rgb * v_shade, 1.0);
-        }"#;
+        }"#);
 
     pub fn meta() -> ShaderMeta {
         ShaderMeta {
             images: vec!["tex".to_string()],
             uniforms: UniformBlockLayout {
-                uniforms: vec![
+                uniforms: [
                     UniformDesc::new("mvp", UniformType::Mat4),
                     UniformDesc::new("base_color", UniformType::Float4),
                     UniformDesc::new("light_dir", UniformType::Float3),
                     UniformDesc::new("lit", UniformType::Float1),
                     UniformDesc::new("alpha_cutoff", UniformType::Float1),
-                    UniformDesc::new("z_clip_min", UniformType::Float1),
-                    UniformDesc::new("z_clip_max", UniformType::Float1),
-                    UniformDesc::new("tex_mix", UniformType::Float1),
-                    UniformDesc::new("vc_mix", UniformType::Float1),
-                ],
+                ].into_iter()
+                    .chain(crate::raw_miniquad::clip_uniform_descs())
+                    .chain([
+                        UniformDesc::new("tex_mix", UniformType::Float1),
+                        UniformDesc::new("vc_mix", UniformType::Float1),
+                    ])
+                    .collect(),
             },
         }
     }
@@ -1535,8 +1527,7 @@ mod mesh_shader {
         pub light_dir: [f32; 3],
         pub lit: f32,
         pub alpha_cutoff: f32,
-        pub z_clip_min: f32,
-        pub z_clip_max: f32,
+        pub clip: crate::raw_miniquad::ClipUniforms,
         /// 0 draws the texture as white, 1 as itself.
         pub tex_mix: f32,
         /// The same for the vertex colours.
@@ -1688,16 +1679,16 @@ mod tests {
         let m = two_floors();
         let down = Vec3::new(0.0, 0.0, -1.0);
         let o = Vec3::new(1.5, 0.5, 10.0);
-        assert_eq!(m.ray(o, down, ZClip::OPEN), Some(5.0));
+        assert_eq!(m.ray(o, down, ClipBox::OPEN), Some(5.0));
         // The upper floor is cut away: the ray goes on to the lower one.
-        assert_eq!(m.ray(o, down, ZClip { min: 0.0, max: 3.0 }), Some(9.0));
-        assert_eq!(m.ray(o, down, ZClip { min: 6.0, max: 9.0 }), None);
+        assert_eq!(m.ray(o, down, ClipBox::band(0.0, 3.0)), Some(9.0));
+        assert_eq!(m.ray(o, down, ClipBox::band(6.0, 9.0)), None);
         // Beside the squares, and from below (two-sided).
-        assert_eq!(m.ray(Vec3::new(3.0, 1.0, 10.0), down, ZClip::OPEN), None);
-        assert_eq!(m.ray(Vec3::new(1.0, 1.0, -2.0), -down, ZClip::OPEN), Some(3.0));
+        assert_eq!(m.ray(Vec3::new(3.0, 1.0, 10.0), down, ClipBox::OPEN), None);
+        assert_eq!(m.ray(Vec3::new(1.0, 1.0, -2.0), -down, ClipBox::OPEN), Some(3.0));
         // Obliquely: through (1, 1, 5) at 45°.
         let d = Vec3::new(1.0, 0.0, -1.0).normalize();
-        let t = m.ray(Vec3::new(-2.0, 1.0, 8.0), d, ZClip::OPEN).unwrap();
+        let t = m.ray(Vec3::new(-2.0, 1.0, 8.0), d, ClipBox::OPEN).unwrap();
         assert!((t - 3.0 * 2f32.sqrt()).abs() < 1e-5, "{t}");
     }
 
@@ -1715,8 +1706,8 @@ mod tests {
         }
         assert!(idx.len() > 3 * 65536);
         let m = PickMesh::new(pos, idx);
-        let t = m.ray(Vec3::new(17.33, 22.71, 10.0), Vec3::new(0.0, 0.0, -1.0), ZClip::OPEN).unwrap();
+        let t = m.ray(Vec3::new(17.33, 22.71, 10.0), Vec3::new(0.0, 0.0, -1.0), ClipBox::OPEN).unwrap();
         assert!((t - 8.0).abs() < 1e-5, "{t}");
-        assert_eq!(m.ray(Vec3::new(31.0, 1.0, 10.0), Vec3::new(0.0, 0.0, -1.0), ZClip::OPEN), None);
+        assert_eq!(m.ray(Vec3::new(31.0, 1.0, 10.0), Vec3::new(0.0, 0.0, -1.0), ClipBox::OPEN), None);
     }
 }

@@ -226,6 +226,44 @@ pub fn outline_xy_bounds(
     (lo, hi)
 }
 
+/// A rectangle in world XY turned about z: the plan half of the clip box.
+///
+/// Frozen into an op the way [`ClassOp::from`] is, for the same reason: the op
+/// has to select at export what it selected on screen, and on screen nothing
+/// outside the box could be seen, sectioned or lassoed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanRect {
+    /// Centre, absolute world XY.
+    pub center: (f64, f64),
+    /// Direction of the length, degrees anticlockwise from +X (east).
+    /// Degrees rather than a unit vector so a sidecar line reads as what was
+    /// set in the panel.
+    pub angle_deg: f64,
+    /// Half the length (along `angle_deg`) and half the width (across it).
+    pub half: (f64, f64),
+}
+
+impl PlanRect {
+    fn axis(&self) -> (f64, f64) {
+        let a = self.angle_deg.to_radians();
+        (a.cos(), a.sin())
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (ax, ay) = self.axis();
+        let (dx, dy) = (x - self.center.0, y - self.center.1);
+        (dx * ax + dy * ay).abs() <= self.half.0 && (dy * ax - dx * ay).abs() <= self.half.1
+    }
+
+    /// World-XY bounds of the rectangle.
+    pub fn bounds(&self) -> ((f64, f64), (f64, f64)) {
+        let (ax, ay) = self.axis();
+        let ex = (self.half.0 * ax).abs() + (self.half.1 * ay).abs();
+        let ey = (self.half.0 * ay).abs() + (self.half.1 * ax).abs();
+        ((self.center.0 - ex, self.center.1 - ey), (self.center.0 + ex, self.center.1 + ey))
+    }
+}
+
 /// The shape an op selects. Every variant is a pure geometric predicate,
 /// which is what lets the same op be replayed over a COPC node whenever it
 /// streams in and again over every node at export.
@@ -242,6 +280,12 @@ pub enum ClassRegion {
         depth: f64,
         /// Lasso polygon in section space: `(metres along the line, absolute Z)`.
         polygon: Vec<(f64, f64)>,
+        /// Height band in force when the op was made, absolute Z. `None` when
+        /// there was none, and for every op written before bands were
+        /// recorded: a section cut through a band shows nothing outside it,
+        /// so without this a lasso drawn past the band's edge reached points
+        /// the slice had hidden.
+        band: Option<(f64, f64)>,
     },
     /// Everything standing above the local ground inside a lasso outline.
     ///
@@ -303,6 +347,10 @@ pub struct ClassOp {
     /// drawn. If it depended on live visibility, an export an hour later with
     /// different classes toggled would reclassify different points.
     pub from: ClassMask,
+    /// The plan rectangle of the clip box, if one was in force; the op
+    /// touches nothing outside it. The box's height band is recorded by the
+    /// region, which has a place for one in every variant.
+    pub clip: Option<PlanRect>,
     /// Cached world-space AABB, for cheap node rejection.
     bbox_min: [f64; 3],
     bbox_max: [f64; 3],
@@ -317,6 +365,7 @@ impl ClassOp {
     ) -> Self {
         let mut op = ClassOp {
             seq, region, target_class, from,
+            clip: None,
             bbox_min: [f64::MAX; 3],
             bbox_max: [f64::MIN; 3],
         };
@@ -332,15 +381,23 @@ impl ClassOp {
         end: (f64, f64),
         depth: f64,
         polygon: Vec<(f64, f64)>,
+        band: Option<(f64, f64)>,
         target_class: u8,
         from: ClassMask,
     ) -> Self {
         ClassOp::new(
             seq,
-            ClassRegion::Corridor { start, end, depth, polygon },
+            ClassRegion::Corridor { start, end, depth, polygon, band },
             target_class,
             from,
         )
+    }
+
+    /// The same op, restricted to a plan rectangle.
+    pub fn with_clip(mut self, clip: Option<PlanRect>) -> Self {
+        self.clip = clip;
+        self.recompute_bbox();
+        self
     }
 
     /// Unit direction along a section line, and its left normal.
@@ -355,7 +412,7 @@ impl ClassOp {
 
     fn recompute_bbox(&mut self) {
         match &self.region {
-            ClassRegion::Corridor { start, end, depth, polygon } => {
+            ClassRegion::Corridor { start, end, depth, polygon, band } => {
                 let Some((dir, normal)) = Self::corridor_axes(*start, *end) else { return };
                 if polygon.is_empty() { return; }
                 let (mut a0, mut a1) = (f64::MAX, f64::MIN);
@@ -363,6 +420,10 @@ impl ClassOp {
                 for &(a, z) in polygon {
                     a0 = a0.min(a); a1 = a1.max(a);
                     z0 = z0.min(z); z1 = z1.max(z);
+                }
+                if let Some((lo, hi)) = band {
+                    z0 = z0.max(*lo);
+                    z1 = z1.min(*hi);
                 }
                 let (mut xmin, mut ymin) = (f64::MAX, f64::MAX);
                 let (mut xmax, mut ymax) = (f64::MIN, f64::MIN);
@@ -385,6 +446,13 @@ impl ClassOp {
                 self.bbox_max = [hi.0, hi.1, *z_max];
             }
         }
+        if let Some(rect) = &self.clip {
+            let (lo, hi) = rect.bounds();
+            self.bbox_min[0] = self.bbox_min[0].max(lo.0);
+            self.bbox_min[1] = self.bbox_min[1].max(lo.1);
+            self.bbox_max[0] = self.bbox_max[0].min(hi.0);
+            self.bbox_max[1] = self.bbox_max[1].min(hi.1);
+        }
     }
 
     /// True if this op could touch the given world-space AABB.
@@ -395,8 +463,10 @@ impl ClassOp {
 
     /// True if the absolute world point falls inside the region.
     pub fn contains(&self, x: f64, y: f64, z: f64) -> bool {
+        if self.clip.is_some_and(|r| !r.contains(x, y)) { return false; }
         match &self.region {
-            ClassRegion::Corridor { start, end, depth, polygon } => {
+            ClassRegion::Corridor { start, end, depth, polygon, band } => {
+                if band.is_some_and(|(lo, hi)| z < lo || z > hi) { return false; }
                 let Some((dir, normal)) = Self::corridor_axes(*start, *end) else { return false };
                 let rx = x - start.0;
                 let ry = y - start.1;
@@ -578,7 +648,7 @@ impl ClassEdits {
     pub fn save(&mut self, source: &str) -> std::io::Result<PathBuf> {
         let path = Self::sidecar_path(source);
         let mut out = String::new();
-        out.push_str("# haiviz manual classification ops, v3\n");
+        out.push_str("# haiviz manual classification ops, v4\n");
         out.push_str(&format!("# source: {}\n", source));
         out.push_str("# from: * = any class, 5 = only class 5, 2|5|6 = only those,\n");
         out.push_str("#       !3|7 = every class except those. The set and complement\n");
@@ -590,6 +660,10 @@ impl ClassEdits {
         out.push_str("# the view plane at o, along unit vectors r (right) and u (up).\n");
         out.push_str("# gvop;seq;from;target;zmin;zmax;ox;oy;oz;rx;ry;rz;ux;uy;uz;gx;gy;a;b;c;offset;u,v;...\n");
         out.push_str("# vvop;seq;from;target;zmin;zmax;ox;oy;oz;rx;ry;rz;ux;uy;uz;u,v;...\n");
+        out.push_str("# v4, only when a clip box was in force: any line may end in\n");
+        out.push_str("# ;box=cx,cy,deg,hl,hw (the plan rectangle: centre, heading in degrees\n");
+        out.push_str("# anticlockwise from east, half length, half width), and an op line in\n");
+        out.push_str("# ;z=zmin,zmax (the height band, which the other kinds already carry).\n");
         for op in &self.ops {
             out.push_str(&format_op(op));
             out.push('\n');
@@ -656,7 +730,29 @@ fn format_view(v: &ViewPlane) -> String {
     format!(";{};{};{};{};{};{};{};{};{}", o[0], o[1], o[2], r[0], r[1], r[2], u[0], u[1], u[2])
 }
 
+/// The keyed fields that may follow an op line's outline: `;z=lo,hi` for a
+/// section lasso's height band and `;box=cx,cy,deg,hl,hw` for the clip box's
+/// plan rectangle. Both are new in sidecar v4 and written only when they
+/// restrict something, so a session that never set a band in a section or a
+/// box anywhere writes the lines it always did. An older haiviz reads a keyed
+/// field as an outline vertex, fails, and skips the line with a warning —
+/// which is the right failure: ignoring the field would widen the op.
+fn format_keyed(op: &ClassOp) -> String {
+    let mut s = String::new();
+    if let ClassRegion::Corridor { band: Some((lo, hi)), .. } = &op.region {
+        s.push_str(&format!(";z={lo},{hi}"));
+    }
+    if let Some(r) = &op.clip {
+        s.push_str(&format!(";box={},{},{},{},{}", r.center.0, r.center.1, r.angle_deg, r.half.0, r.half.1));
+    }
+    s
+}
+
 fn format_op(op: &ClassOp) -> String {
+    format!("{}{}", format_region(op), format_keyed(op))
+}
+
+fn format_region(op: &ClassOp) -> String {
     let from = format_mask(&op.from);
     let outline = |polygon: &[(f64, f64)]| -> String {
         polygon.iter().map(|(a, b)| format!(";{a},{b}")).collect()
@@ -679,7 +775,7 @@ fn format_op(op: &ClassOp) -> String {
                 op.seq, from, op.target_class, z_min, z_max, format_view(v), outline(polygon),
             )
         }
-        ClassRegion::Corridor { start, end, depth, polygon } => {
+        ClassRegion::Corridor { start, end, depth, polygon, band: _ } => {
             let mut s = format!(
                 "op;{};{};{};{};{};{};{};{}",
                 op.seq, from, op.target_class,
@@ -716,7 +812,20 @@ fn format_op(op: &ClassOp) -> String {
 }
 
 fn parse_op(line: &str) -> Option<ClassOp> {
-    let parts: Vec<&str> = line.split(';').collect();
+    let mut parts: Vec<&str> = line.split(';').collect();
+    // Keyed fields trail the outline; see `format_keyed`. One this build does
+    // not know fails the line rather than being dropped, for the same reason
+    // an older build fails on these.
+    let (mut band, mut clip) = (None, None);
+    while let Some((key, value)) = parts.last().and_then(|p| p.split_once('=')) {
+        let v: Vec<f64> = value.split(',').map(|x| x.trim().parse::<f64>().ok()).collect::<Option<_>>()?;
+        match (key.trim(), v.as_slice()) {
+            ("z", &[lo, hi]) => band = Some((lo, hi)),
+            ("box", &[cx, cy, deg, hl, hw]) => clip = Some(PlanRect { center: (cx, cy), angle_deg: deg, half: (hl, hw) }),
+            _ => return None,
+        }
+        parts.pop();
+    }
     if parts.len() < 4 { return None; }
     let kind = parts[0];
     let seq = parts[1].trim().parse::<u64>().ok()?;
@@ -741,6 +850,7 @@ fn parse_op(line: &str) -> Option<ClassOp> {
                 end: (f(6)?, f(7)?),
                 depth: f(8)?,
                 polygon: read_polygon(9)?,
+                band: band.take(),
             }
         }
         "gop" => {
@@ -786,7 +896,10 @@ fn parse_op(line: &str) -> Option<ClassOp> {
         }
         _ => return None,
     };
-    Some(ClassOp::new(seq, region, target_class, from))
+    // A band is only ever written on a corridor line; the other kinds carry
+    // their own.
+    if band.is_some() { return None; }
+    Some(ClassOp::new(seq, region, target_class, from).with_clip(clip))
 }
 
 /// A ground plane fitted to a lasso footprint.
@@ -1042,6 +1155,7 @@ mod tests {
             (200.0, 200.0),
             5.0,
             vec![(10.0, 0.0), (30.0, 0.0), (30.0, 20.0), (10.0, 20.0)],
+            None,
             target,
             from,
         )
@@ -1067,7 +1181,7 @@ mod tests {
         let op = ClassOp::corridor(
             0, (0.0, 0.0), (100.0, 100.0), 2.0,
             vec![(9.0, -1.0), (11.0, -1.0), (11.0, 1.0), (9.0, 1.0)],
-            7, ClassMask::ALL,
+            None, 7, ClassMask::ALL,
         );
         let d = (50.0f64).sqrt();
         assert!(op.contains(d, d, 0.0));
@@ -1315,6 +1429,142 @@ mod tests {
         assert_eq!(ClassEdits::load(&source_str).ops.len(), 3);
 
         let _ = std::fs::remove_file(&sidecar);
+    }
+
+    /// 30° from east, 20 m long and 4 m wide, around (100, 200).
+    fn turned_rect() -> PlanRect {
+        PlanRect { center: (100.0, 200.0), angle_deg: 30.0, half: (10.0, 2.0) }
+    }
+
+    /// The world point `along` metres down `r`'s length and `across` its width.
+    fn at(r: &PlanRect, along: f64, across: f64) -> (f64, f64) {
+        let (c, s) = (r.angle_deg.to_radians().cos(), r.angle_deg.to_radians().sin());
+        (r.center.0 + along * c - across * s, r.center.1 + along * s + across * c)
+    }
+
+    #[test]
+    fn a_plan_rect_selects_inside_its_turned_sides() {
+        let r = turned_rect();
+        for (along, across, inside) in [
+            (0.0, 0.0, true), (9.9, 0.0, true), (-9.9, 1.9, true),
+            (10.1, 0.0, false), (0.0, 2.1, false), (0.0, -2.1, false),
+        ] {
+            let (x, y) = at(&r, along, across);
+            assert_eq!(r.contains(x, y), inside, "({along}, {across})");
+        }
+        // Inside the axis-aligned bounds but off the turned sides.
+        let ((x0, y0), (x1, y1)) = r.bounds();
+        assert!(!r.contains(x0 + 0.5, y1 - 0.5));
+        // The bounds hold every corner, and no more than the corners need.
+        for (a, w) in [(10.0, 2.0), (10.0, -2.0), (-10.0, 2.0), (-10.0, -2.0)] {
+            let (x, y) = at(&r, a, w);
+            assert!(x >= x0 - 1e-9 && x <= x1 + 1e-9 && y >= y0 - 1e-9 && y <= y1 + 1e-9);
+        }
+        let (cx, _) = at(&r, 10.0, -2.0);
+        assert!((x1 - cx).abs() < 1e-9, "the far corner is the bound");
+    }
+
+    #[test]
+    fn the_clip_box_bounds_ops_of_every_kind() {
+        let r = turned_rect();
+        let inside = at(&r, 5.0, 0.0);
+        let beyond = at(&r, 15.0, 0.0);
+
+        // A section lasso along the box's length, reaching past its end and
+        // above and below the band.
+        let end = at(&r, 30.0, 0.0);
+        let corridor = ClassOp::corridor(
+            0, at(&r, -20.0, 0.0), end, 1.0,
+            vec![(0.0, -10.0), (50.0, -10.0), (50.0, 30.0), (0.0, 30.0)],
+            Some((0.0, 10.0)), 7, ClassMask::ALL,
+        ).with_clip(Some(r));
+        assert!(corridor.contains(inside.0, inside.1, 5.0));
+        assert!(!corridor.contains(beyond.0, beyond.1, 5.0), "past the end of the box");
+        assert!(!corridor.contains(inside.0, inside.1, 15.0), "above the band");
+        assert!(!corridor.contains(inside.0, inside.1, -5.0), "below the band");
+
+        let volume = ClassOp::new(
+            1,
+            ClassRegion::Volume { polygon: vec![(0.0, 0.0), (300.0, 0.0), (300.0, 400.0), (0.0, 400.0)], view: None, z_min: 0.0, z_max: 10.0 },
+            7, ClassMask::ALL,
+        ).with_clip(Some(r));
+        assert!(volume.contains(inside.0, inside.1, 5.0));
+        assert!(!volume.contains(beyond.0, beyond.1, 5.0));
+
+        // The cached bounds shrink to the box, so nodes beside it are
+        // rejected before any point is looked at.
+        let ((x0, y0), (x1, y1)) = r.bounds();
+        assert!(volume.intersects_aabb(&[x0, y0, 0.0], &[x1, y1, 1.0]));
+        assert!(!volume.intersects_aabb(&[x1 + 1.0, y0, 0.0], &[x1 + 50.0, y1, 1.0]));
+        assert!(!corridor.intersects_aabb(&[x0, y0, 11.0], &[x1, y1, 20.0]), "above the band");
+    }
+
+    #[test]
+    fn clip_box_fields_survive_the_sidecar_and_are_only_written_when_set() {
+        let r = turned_rect();
+        let corridor = ClassOp::corridor(
+            2, (90.0, 190.0), (110.0, 210.0), 3.0,
+            vec![(0.0, -5.0), (30.0, -5.0), (30.0, 25.0), (0.0, 25.0)],
+            Some((1.5, 12.25)), 7, ClassMask::ALL,
+        ).with_clip(Some(r));
+        let volume = ClassOp::new(
+            3,
+            ClassRegion::Volume { polygon: square(50.0), view: None, z_min: 0.0, z_max: 20.0 },
+            18, ClassMask::single(1),
+        ).with_clip(Some(r));
+        for (op, kind) in [(&corridor, "op;"), (&volume, "vop;")] {
+            let line = format_op(op);
+            assert!(line.starts_with(kind) && line.contains(";box="), "{line}");
+            let back = parse_op(&line).expect("parses");
+            assert_eq!(back.clip, Some(r));
+            for along in [-12.0, -9.0, 0.0, 9.0, 12.0] {
+                for across in [-3.0, -1.0, 0.0, 1.0, 3.0] {
+                    for z in [0.0, 5.0, 13.0] {
+                        let (x, y) = at(&r, along, across);
+                        assert_eq!(op.contains(x, y, z), back.contains(x, y, z), "{kind} at ({along}, {across}, {z})");
+                    }
+                }
+            }
+        }
+        assert!(format_op(&corridor).contains(";z=1.5,12.25;"));
+        assert!(!format_op(&volume).contains(";z="), "a vop carries its band already");
+
+        // With no box and no band, the lines are the ones v3 wrote.
+        for line in [format_op(&box_op_mask(7, ClassMask::ALL)), format_op(&ClassOp::new(
+            0, ClassRegion::Volume { polygon: square(5.0), view: None, z_min: 0.0, z_max: 1.0 }, 7, ClassMask::ALL,
+        ))] {
+            assert!(!line.contains('='), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_older_build_skips_a_line_with_a_clip_box() {
+        // Builds before v4 read everything after the fixed fields as `a,b`
+        // vertices. A keyed field must fail that, or an older build would
+        // apply the op without the box — to more points than were visible.
+        for token in ["z=1.5,12.25", "box=100,200,30,10,2"] {
+            let (a, _) = token.split_once(',').unwrap();
+            assert!(a.trim().parse::<f64>().is_err(), "{token}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_misplaced_keyed_fields_fail_the_line() {
+        let op = "op;0;*;7;0;0;10;0;1;0,0;5,0;5,5";
+        assert!(parse_op(op).is_some());
+        assert!(parse_op(&format!("{op};box=1,2,3,4,5")).is_some());
+        assert!(parse_op(&format!("{op};z=0,5;box=1,2,3,4,5")).is_some());
+        // A field this build does not know would be dropped, widening the op.
+        assert!(parse_op(&format!("{op};crop=1,2")).is_none());
+        assert!(parse_op(&format!("{op};box=1,2,3")).is_none());
+        assert!(parse_op(&format!("{op};box=1,2,x,4,5")).is_none());
+        // The other kinds carry their band in fixed fields.
+        assert!(parse_op("vop;0;*;7;0;5;0,0;5,0;5,5;z=0,5").is_none());
+        // The README's examples.
+        let v = parse_op("vop;12;*;7;3.5;9.75;155010,453080;155030,453080;155030,453095;box=155020.5,453087.25,30,12,4").unwrap();
+        assert_eq!(v.clip, Some(PlanRect { center: (155020.5, 453087.25), angle_deg: 30.0, half: (12.0, 4.0) }));
+        let o = parse_op("op;13;*;7;155000;453080;155040;453080;2;10,4;30,4;30,12;10,12;z=5.5,11;box=155020.5,453087.25,30,12,4").unwrap();
+        assert!(matches!(o.region, ClassRegion::Corridor { band: Some((5.5, 11.0)), .. }));
     }
 
     #[test]

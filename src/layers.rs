@@ -21,7 +21,7 @@ use glam::Vec3;
 use miniquad::*;
 
 use crate::obj_mesh::{self, ObjColour, ObjDesc, ObjMesh};
-use crate::raw_miniquad::ZClip;
+use crate::raw_miniquad::ClipBox;
 use crate::splats::{self, SplatCloud, SplatFile};
 use crate::tiles3d::{Detail, Lighting, Tileset, TilesetDesc};
 
@@ -192,11 +192,11 @@ impl Layers {
 
     /// The nearest mesh surface or splat surface under a viewer-space ray
     /// `o + t d` (`d` unit length), among the layers shown and as drawn:
-    /// cut by the height band, splats cropped, tiles at the detail on screen.
+    /// cut by the clip box, splats cropped, tiles at the detail on screen.
     /// A splat surface is where the splats along the ray reach half opacity.
     /// `mpp` is metres per physical pixel. Tileset point content is not
     /// searched. `t` may be negative for splats centred behind `o`.
-    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, z_clip: ZClip) -> Option<LayerHit> {
+    pub fn pick(&self, o: Vec3, d: Vec3, mpp: f32, clip: ClipBox) -> Option<LayerHit> {
         let mut best: Option<LayerHit> = None;
         let mut offer = |t: f32, layer: &dyn Fn() -> String, what: &'static str| {
             if best.as_ref().is_none_or(|b| t < b.t) {
@@ -204,17 +204,17 @@ impl Layers {
             }
         };
         for ts in &self.tilesets {
-            if let Some((t, what)) = ts.pick(o, d, mpp, z_clip) {
+            if let Some((t, what)) = ts.pick(o, d, mpp, clip) {
                 offer(t, &|| ts.name(), what);
             }
         }
         for m in &self.objs {
-            if let Some(t) = m.pick(o, d, z_clip) {
+            if let Some(t) = m.pick(o, d, clip) {
                 offer(t, &|| m.name(), "mesh");
             }
         }
         for s in &self.splats {
-            if let Some(t) = s.pick(o, d, mpp, z_clip) {
+            if let Some(t) = s.pick(o, d, mpp, clip) {
                 offer(t, &|| s.name(), "splats");
             }
         }
@@ -264,16 +264,16 @@ impl Layers {
 
     /// Draw the tilesets' points into the point pass that is current — the
     /// EDL target or the default framebuffer — beside the clouds' own.
-    pub fn draw_points(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, point_size: f32, z_clip: ZClip, depth_only: bool) {
+    pub fn draw_points(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, point_size: f32, clip: ClipBox, depth_only: bool) {
         for t in &self.tilesets {
-            t.draw_points(ctx, view_proj, point_size, z_clip, depth_only);
+            t.draw_points(ctx, view_proj, point_size, clip, depth_only);
         }
     }
 
     /// Draw into the default framebuffer over the cloud. `vp` is the view
     /// rect in physical pixels, as `ViewRect::gl` gives it.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, front: Vec3, right: Vec3, up: Vec3, vp: (i32, i32, i32, i32), z_clip: ZClip) {
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, front: Vec3, right: Vec3, up: Vec3, vp: (i32, i32, i32, i32), clip: ClipBox) {
         if self.is_empty() {
             return;
         }
@@ -283,17 +283,17 @@ impl Layers {
         // the view and a face turned to the camera is never black.
         let light = (-front + up * 0.6 + right * 0.4).normalize();
         for t in &self.tilesets {
-            t.draw(ctx, view_proj, light, self.lighting, z_clip);
+            t.draw(ctx, view_proj, light, self.lighting, clip);
         }
         for o in &self.objs {
-            o.draw(ctx, view_proj, light, self.lighting, z_clip);
+            o.draw(ctx, view_proj, light, self.lighting, clip);
         }
         // Splats last: they blend over everything opaque.
         for t in &self.tilesets {
-            t.draw_splats(ctx, view_proj, (vp.2 as f32, vp.3 as f32), z_clip);
+            t.draw_splats(ctx, view_proj, (vp.2 as f32, vp.3 as f32), clip);
         }
         for s in &self.splats {
-            s.draw(ctx, view_proj, (vp.2 as f32, vp.3 as f32), z_clip);
+            s.draw(ctx, view_proj, (vp.2 as f32, vp.3 as f32), clip);
         }
         ctx.end_render_pass();
     }
