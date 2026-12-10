@@ -18,8 +18,14 @@
 //! index that is the only per-instance attribute. A re-sort then uploads 4
 //! bytes per splat, not the 50 the splat itself takes.
 //!
-//! Colour is the SH DC term only; the view-dependent bands are read past.
-//! For an inspection viewer that loses glints, not geometry.
+//! Colour: the SH DC term and, where the splats have it, the first band
+//! (degree 1) seen along the view direction, which under an orthographic
+//! camera is the same for every splat (one uniform). Higher bands are read
+//! past. Trainers put part of the shading and contrast into that band: drawn
+//! without it, a model trained with SH degree 1 looks softer and blotchy (the
+//! K2 substation, 2026-12-10: 6–10 grey levels off on average, 11% less local
+//! contrast). Each splat's band is three half-float texels (r, g, b: the DC
+//! colour unclamped and the band as a vector, see [`Sh1`]).
 //!
 //! Splats trained antialiased (Mip-Splatting's 2-D filter: Brush's `mip`
 //! render mode, which its PLY comment `SplatRenderMode: mip` names, or SPZ's
@@ -55,6 +61,49 @@ use crate::raw_miniquad::ClipBox;
 /// arithmetic in the shader is exact in `float`.
 const TEX_W: usize = 4096;
 const SH_C0: f32 = 0.282_094_8;
+const SH_C1: f32 = 0.488_602_5;
+
+/// One splat's colour with its first spherical-harmonic band, per channel
+/// (r, g, b): the DC colour 0.5 + C0 · f_dc, not clamped, and C1 times the
+/// band's three coefficients as a vector `v`, so that the colour seen looking
+/// along the unit direction `d` (camera to splat) is `base + d · v`, clamped
+/// to 0..1 (3DGS's `0.5 + C0 f_dc − C1 y k0 + C1 z k1 − C1 x k2`). The
+/// vector is in the frame of the splats' centres: the file's, then viewer
+/// space ([`sh1_through`]).
+pub type Sh1 = [[f32; 4]; 3];
+
+/// [`Sh1`] from the DC coefficients and the first band's, `k[c]` channel c's
+/// three (m = −1, 0, 1, the order 3DGS trainers store them in).
+pub fn sh1(dc: [f32; 3], k: [[f32; 3]; 3]) -> Sh1 {
+    [0, 1, 2].map(|c| [0.5 + SH_C0 * dc[c], -SH_C1 * k[c][2], -SH_C1 * k[c][0], SH_C1 * k[c][1]])
+}
+
+/// The band's vectors carried through a linear map `l` from the splats'
+/// frame: a direction `d` there is `l⁻¹ d'` normalised, so `v` becomes
+/// `|det l|^⅓ · l⁻ᵀ v` (exact for a rotation with a uniform scale; the RD
+/// scale's few 10⁻⁴ of anisotropy are left out).
+pub fn sh1_through(l: &Mat3, sh: &Sh1) -> Sh1 {
+    let det = l.determinant();
+    if det == 0.0 || !det.is_finite() {
+        return *sh;
+    }
+    let m = l.inverse().transpose() * det.abs().cbrt();
+    sh.map(|t| {
+        let v = m * Vec3::new(t[1], t[2], t[3]);
+        [t[0], v.x, v.y, v.z]
+    })
+}
+
+/// [`Sh1`]'s colour seen along `d` (unit), clamped, as the shader computes it.
+#[cfg(test)]
+pub fn sh1_colour(sh: &Sh1, d: Vec3) -> [f32; 3] {
+    sh.map(|t| (t[0] + d.dot(Vec3::new(t[1], t[2], t[3]))).clamp(0.0, 1.0))
+}
+
+/// Flags in the fourth component of [`SplatTexels::t2`]: trained antialiased.
+const FLAG_AA: u32 = 1;
+/// Has a first SH band in [`SplatTexels::sh`].
+const FLAG_SH: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Georef {
@@ -112,6 +161,8 @@ pub struct SplatFile {
     /// Upper triangle of the 3D covariance: xx, xy, xz, yy, yz, zz.
     pub cov: Vec<[f32; 6]>,
     pub rgba: Vec<[u8; 4]>,
+    /// The first SH band, one per splat; empty when the PLY has none.
+    pub sh: Vec<Sh1>,
     /// Splats skipped as fully transparent.
     pub dropped: usize,
     pub georef: Georef,
@@ -272,15 +323,19 @@ pub fn transform_covariance(l: &Mat3, v: [f32; 6]) -> [f32; 6] {
     [c.x_axis.x, c.y_axis.x, c.z_axis.x, c.y_axis.y, c.z_axis.y, c.z_axis.z]
 }
 
-/// Splats in the layout the shader reads: three texels each.
+/// Splats in the layout the shader reads: three texels each, and three more
+/// for the first SH band.
 /// `t0` = centre (viewer space) and colour packed as r·65536 + g·256 + b;
-/// `t1` = xx, xy, xz, alpha; `t2` = yy, yz, zz, and 1 for a splat trained
-/// antialiased (0 classic).
+/// `t1` = xx, xy, xz, alpha; `t2` = yy, yz, zz, and flags: 1 for a splat
+/// trained antialiased (0 classic), + 2 for one with an SH band. `sh` = the
+/// band per channel ([`Sh1`], viewer space): empty when no splat has one,
+/// else one per splat (zeros where the flag is off).
 #[derive(Default)]
 pub struct SplatTexels {
     pub t0: Vec<[f32; 4]>,
     pub t1: Vec<[f32; 4]>,
     pub t2: Vec<[f32; 4]>,
+    pub sh: [Vec<[f32; 4]>; 3],
 }
 
 impl SplatTexels {
@@ -290,32 +345,80 @@ impl SplatTexels {
     pub fn is_empty(&self) -> bool {
         self.t0.is_empty()
     }
+    /// Whether any splat has an SH band.
+    pub fn has_sh(&self) -> bool {
+        !self.sh[0].is_empty()
+    }
     pub fn push(&mut self, center: [f32; 3], v: [f32; 6], rgba: [u8; 4]) {
         let [r, g, b, a] = rgba;
         let packed = r as f32 * 65536.0 + g as f32 * 256.0 + b as f32;
         self.t0.push([center[0], center[1], center[2], packed]);
         self.t1.push([v[0], v[1], v[2], a as f32 / 255.0]);
         self.t2.push([v[3], v[4], v[5], 0.0]);
+        if self.has_sh() {
+            for c in &mut self.sh {
+                c.push([0.0; 4]);
+            }
+        }
+    }
+    /// [`push`](Self::push) with the splat's first SH band (viewer space);
+    /// `rgba` is still its DC colour, for Point Info and the band's absence.
+    pub fn push_sh(&mut self, center: [f32; 3], v: [f32; 6], rgba: [u8; 4], sh: &Sh1) {
+        let i = self.t0.len();
+        self.push(center, v, rgba);
+        // The first band: zeros for the splats before it.
+        for (c, t) in self.sh.iter_mut().zip(sh) {
+            c.resize(i + 1, [0.0; 4]);
+            c[i] = *t;
+        }
+        self.t2[i][3] = (flags(self.t2[i][3]) | FLAG_SH) as f32;
     }
     /// Mark every splat as trained antialiased.
     pub fn set_antialiased(&mut self) {
         for t in &mut self.t2 {
-            t[3] = 1.0;
+            t[3] = (flags(t[3]) | FLAG_AA) as f32;
         }
     }
     pub fn append(&mut self, mut other: SplatTexels) {
+        if self.has_sh() != other.has_sh() {
+            let (n, m) = (self.len(), other.len());
+            for c in &mut self.sh {
+                c.resize(n, [0.0; 4]);
+            }
+            for c in &mut other.sh {
+                c.resize(m, [0.0; 4]);
+            }
+        }
         self.t0.append(&mut other.t0);
         self.t1.append(&mut other.t1);
         self.t2.append(&mut other.t2);
+        for (a, b) in self.sh.iter_mut().zip(&mut other.sh) {
+            a.append(b);
+        }
     }
+}
+
+/// The flags of a `t2` texel's fourth component.
+fn flags(w: f32) -> u32 {
+    w as u32
+}
+
+/// Decoded splats in their file's frame: one row each, their first SH band
+/// (empty when they have none) and whether they were trained antialiased.
+#[derive(Default)]
+pub struct SplatSet {
+    pub rows: Vec<SplatRow>,
+    pub sh: Vec<Sh1>,
+    pub antialiased: bool,
 }
 
 /// Decode an SPZ blob (Niantic's compressed splats, gzipped), as
 /// `KHR_gaussian_splatting_compression_spz` embeds it, into the file's own
 /// frame — the glTF accessor space, with no axis change. Versions 2 and 3;
-/// the spherical-harmonic bands are skipped like the PLY's. Also whether the
-/// splats were trained antialiased (the header's flag 0x1).
-pub fn decode_spz(gz: &[u8]) -> Result<(Vec<SplatRow>, bool), String> {
+/// the first spherical-harmonic band is kept, higher ones skipped, like the
+/// PLY's. Also whether the splats were trained antialiased (the header's flag
+/// 0x1).
+pub fn decode_spz(gz: &[u8]) -> Result<SplatSet, String> {
     let mut raw = Vec::new();
     flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).map_err(|e| format!("SPZ: {e}"))?;
     if raw.len() < 16 || raw[0..4] != 0x5053_474e_u32.to_le_bytes() {
@@ -344,8 +447,11 @@ pub fn decode_spz(gz: &[u8]) -> Result<(Vec<SplatRow>, bool), String> {
     let color = &raw[16 + 10 * n..16 + 13 * n];
     let scale = &raw[16 + 13 * n..16 + 16 * n];
     let rot = &raw[16 + 16 * n..16 + (16 + rot_size) * n];
+    // Per splat its coefficients, each r, g, b (the channel the inner axis),
+    // as bytes (x − 128) / 128.
+    let shb = &raw[16 + (16 + rot_size) * n..16 + (16 + rot_size + 3 * sh_dim) * n];
     let step = 1.0 / (1u32 << frac) as f32;
-    let rows = (0..n)
+    let decoded: Vec<(SplatRow, Option<Sh1>)> = (0..n)
         .into_par_iter()
         .filter_map(|i| {
             let a = alpha[i];
@@ -387,14 +493,22 @@ pub fn decode_spz(gz: &[u8]) -> Result<(Vec<SplatRow>, bool), String> {
                 Quat::from_xyzw(q[0], q[1], q[2], q[3])
             };
             // Colour is the DC coefficient over a fixed range: f = (c − ½)/0.15.
-            let rgb = [0, 1, 2].map(|k| {
-                let f = (color[3 * i + k] as f32 / 255.0 - 0.5) / 0.15;
-                ((0.5 + SH_C0 * f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            let dc = [0, 1, 2].map(|k| (color[3 * i + k] as f32 / 255.0 - 0.5) / 0.15);
+            let rgb = dc.map(|f| ((0.5 + SH_C0 * f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            let sh = (sh_dim > 0).then(|| {
+                let b = &shb[3 * sh_dim * i..];
+                let k = |j: usize, c: usize| (b[3 * j + c] as f32 - 128.0) / 128.0;
+                sh1(dc, [0, 1, 2].map(|c| [k(0, c), k(1, c), k(2, c)]))
             });
-            Some((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], a]))
+            Some(((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], a]), sh))
         })
         .collect();
-    Ok((rows, antialiased))
+    let mut out = SplatSet { antialiased, ..Default::default() };
+    for (row, sh) in decoded {
+        out.rows.push(row);
+        out.sh.extend(sh);
+    }
+    Ok(out)
 }
 
 pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
@@ -433,10 +547,22 @@ pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
         (Some(a), Some(b), Some(c)) => Some([a, b, c]),
         _ => None,
     };
+    // The first SH band: f_rest_ is channel-major (Inria's layout, which
+    // Brush and gsplat write too), K coefficients per channel, the band's
+    // three first.
+    let n_rest = (0..).take_while(|i| v.prop(&format!("f_rest_{i}")).is_some()).count();
+    let rest: Option<[[(PlyType, usize); 3]; 3]> = match dc {
+        Some(_) if n_rest >= 9 && n_rest % 3 == 0 => {
+            let k = n_rest / 3;
+            Some([0, 1, 2].map(|c| [0, 1, 2].map(|j| v.prop(&format!("f_rest_{}", c * k + j)).unwrap())))
+        }
+        _ => None,
+    };
 
     let mut local = Vec::with_capacity(v.count);
     let mut cov = Vec::with_capacity(v.count);
     let mut rgba = Vec::with_capacity(v.count);
+    let mut sh = Vec::with_capacity(if rest.is_some() { v.count } else { 0 });
     let mut dropped = 0;
     const BATCH: usize = 1 << 16;
     let mut buf = vec![0u8; BATCH * v.stride];
@@ -445,7 +571,7 @@ pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
         let n = left.min(BATCH);
         let bytes = &mut buf[..n * v.stride];
         r.read_exact(bytes).map_err(|e| format!("{}: {e} (file shorter than its header says)", path.display()))?;
-        let rows: Vec<Option<SplatRow>> = bytes
+        let rows: Vec<Option<(SplatRow, Option<Sh1>)>> = bytes
             .par_chunks_exact(v.stride)
             .map(|rec| {
                 let g = |(t, o): (PlyType, usize)| t.read(&rec[o..]);
@@ -465,15 +591,17 @@ pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
                     (None, Some(c8)) => [0, 1, 2].map(|k| g(c8[k]).clamp(0.0, 255.0) as u8),
                     _ => [200, 200, 200],
                 };
-                Some((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], (alpha * 255.0 + 0.5) as u8]))
+                let band = dc.zip(rest).map(|(dc, k)| sh1(dc.map(g), k.map(|c| c.map(g))));
+                Some(((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], (alpha * 255.0 + 0.5) as u8]), band))
             })
             .collect();
         for row in rows {
             match row {
-                Some((p, c, col)) => {
+                Some(((p, c, col), band)) => {
                     local.push(p);
                     cov.push(c);
                     rgba.push(col);
+                    sh.extend(band);
                 }
                 None => dropped += 1,
             }
@@ -483,7 +611,7 @@ pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
     if local.is_empty() {
         return Err("the PLY has no visible splats".into());
     }
-    Ok(SplatFile { path: path.to_path_buf(), local, cov, rgba, dropped, georef: Georef::find(path), antialiased })
+    Ok(SplatFile { path: path.to_path_buf(), local, cov, rgba, sh, dropped, georef: Georef::find(path), antialiased })
 }
 
 impl SplatFile {
@@ -528,6 +656,26 @@ fn float_texture(ctx: &mut dyn RenderingBackend, w: usize, h: usize) -> TextureI
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F as GLint, w as GLint, h as GLint, 0, GL_RGBA, GL_FLOAT, std::ptr::null());
     });
     tex
+}
+
+/// An RGBA16F texture for the SH bands: half floats hold a colour and its
+/// band to a few 10⁻⁴, and take half the memory. Filled from `f32`s like the
+/// others ([`upload_texels`]: GL converts).
+fn half_texture(ctx: &mut dyn RenderingBackend, w: usize, h: usize) -> TextureId {
+    ctx.new_texture(
+        TextureAccess::Static,
+        TextureSource::Empty,
+        TextureParams {
+            format: TextureFormat::RGBA16F,
+            wrap: TextureWrap::Clamp,
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: MipmapFilterMode::None,
+            width: w as u32,
+            height: h as u32,
+            ..Default::default()
+        },
+    )
 }
 
 /// Run raw GL with `tex` bound, then put the binding back exactly as found:
@@ -611,8 +759,8 @@ pub fn ray_candidates(tex: &SplatTexels, o: Vec3, d: Vec3, mpp: f32, clip: ClipB
             // cancel away the centimetres a few hundred metres out in f32.
             let tc = (mu - o).dot(d);
             let q = o + d * tc - mu;
-            let ([xx, xy, xz, alpha], [yy, yz, zz, aa]) = (tex.t1[i], tex.t2[i]);
-            let aa = aa > 0.5;
+            let ([xx, xy, xz, alpha], [yy, yz, zz, fl]) = (tex.t1[i], tex.t2[i]);
+            let aa = flags(fl) & FLAG_AA != 0;
             let blur = if aa { 0.1 } else { 0.3 } * mpp * mpp;
             let alpha = if aa {
                 let s = Mat3::from_cols(Vec3::new(xx, xy, xz), Vec3::new(xy, yy, yz), Vec3::new(xz, yz, zz));
@@ -764,6 +912,10 @@ struct SortRes {
 /// eviction which tiles those are.
 pub struct SplatAtlas {
     textures: Option<[TextureId; 3]>,
+    /// The SH bands' textures, made when the first tile with bands arrives.
+    sh_textures: Option<[TextureId; 3]>,
+    /// Bound in their place until then.
+    no_sh: TextureId,
     rows: usize,
     slots: Slots,
     quad: BufferId,
@@ -802,6 +954,8 @@ impl SplatAtlas {
             .expect("cannot spawn the splat sort thread");
         SplatAtlas {
             textures: None,
+            sh_textures: None,
+            no_sh: half_texture(ctx, 1, 1),
             rows: 0,
             slots: Slots::default(),
             quad,
@@ -855,15 +1009,34 @@ impl SplatAtlas {
                 ctx.delete_texture(t);
             }
         }
+        if let Some(old) = self.sh_textures.take() {
+            let sh = [0, 1, 2].map(|_| half_texture(ctx, TEX_W, rows));
+            for (start, t) in resident.iter().filter(|(_, t)| t.has_sh()) {
+                for (k, data) in t.sh.iter().enumerate() {
+                    upload_texels(ctx, sh[k], *start, data);
+                }
+            }
+            for t in old {
+                ctx.delete_texture(t);
+            }
+            self.sh_textures = Some(sh);
+        }
         self.rows = rows;
         self.free(old_cap, rows * TEX_W - old_cap);
         true
     }
 
-    pub fn upload(&self, ctx: &mut dyn RenderingBackend, start: usize, t: &SplatTexels) {
-        if let Some(tex) = self.textures {
-            for (k, data) in [&t.t0, &t.t1, &t.t2].into_iter().enumerate() {
-                upload_texels(ctx, tex[k], start, data);
+    pub fn upload(&mut self, ctx: &mut dyn RenderingBackend, start: usize, t: &SplatTexels) {
+        let Some(tex) = self.textures else { return };
+        for (k, data) in [&t.t0, &t.t1, &t.t2].into_iter().enumerate() {
+            upload_texels(ctx, tex[k], start, data);
+        }
+        if t.has_sh() {
+            // No tile before this one had bands: nothing to fill in but its.
+            let rows = self.rows;
+            let sh = *self.sh_textures.get_or_insert_with(|| [0, 1, 2].map(|_| half_texture(ctx, TEX_W, rows)));
+            for (k, data) in t.sh.iter().enumerate() {
+                upload_texels(ctx, sh[k], start, data);
             }
         }
     }
@@ -916,13 +1089,19 @@ impl SplatAtlas {
         }
     }
 
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox) {
+    /// `front`: the view direction in viewer space (unit), for the SH bands.
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox, front: Vec3) {
         let (Some(textures), Some((order, _))) = (self.textures, self.order) else { return };
         if self.shown_count == 0 {
             return;
         }
+        let sh = self.sh_textures.unwrap_or([self.no_sh; 3]);
         ctx.apply_pipeline(&self.pipeline);
-        ctx.apply_bindings(&Bindings { vertex_buffers: vec![self.quad, order], index_buffer: self.quad_idx, images: textures.to_vec() });
+        ctx.apply_bindings(&Bindings {
+            vertex_buffers: vec![self.quad, order],
+            index_buffer: self.quad_idx,
+            images: textures.into_iter().chain(sh).collect(),
+        });
         ctx.apply_uniforms(UniformsSource::table(&splat_shader::Uniforms {
             mvp: *view_proj,
             viewport: [viewport.0, viewport.1],
@@ -930,6 +1109,8 @@ impl SplatAtlas {
             clip: clip.uniforms(),
             crop_lo: [-1.0e9; 3],
             crop_hi: [1.0e9; 3],
+            view_dir: front.to_array(),
+            sh_on: 1.0,
         }));
         // As in `SplatCloud::draw`.
         unsafe { miniquad::gl::glDepthMask(miniquad::gl::GL_FALSE as _) };
@@ -939,11 +1120,10 @@ impl SplatAtlas {
 
     pub fn unload(mut self, ctx: &mut dyn RenderingBackend) {
         self.sort_tx = None;
-        if let Some(t) = self.textures {
-            for t in t {
-                ctx.delete_texture(t);
-            }
+        for t in self.textures.into_iter().chain(self.sh_textures).flatten() {
+            ctx.delete_texture(t);
         }
+        ctx.delete_texture(self.no_sh);
         if let Some((b, _)) = self.order {
             ctx.delete_buffer(b);
         }
@@ -961,6 +1141,10 @@ pub struct SplatCloud {
     pub georef: Georef,
     /// Trained antialiased, and drawn so.
     pub antialiased: bool,
+    /// The splats have a first SH band (view-dependent colour).
+    pub sh: bool,
+    /// Draw it (with `sh`); off shows the DC colour alone.
+    pub view_colour: bool,
     /// Hide splats centred outside the scene's box; see `crop_box`.
     pub crop: bool,
     world_lo: DVec3,
@@ -969,6 +1153,8 @@ pub struct SplatCloud {
     crop_lo: Vec3,
     crop_hi: Vec3,
     textures: [TextureId; 3],
+    /// The SH bands' textures; one 1 × 1 texture three times without bands.
+    sh_textures: [TextureId; 3],
     tex_h: usize,
     quad: BufferId,
     quad_idx: BufferId,
@@ -1012,8 +1198,16 @@ impl SplatCloud {
         // covariance follows as D Σ Dᵀ.
         let s = g.horizontal_scale as f32;
         let (sxx, sxz) = (1.0 / (s * s), 1.0 / s);
-        for ((c, v), col) in centers.iter().zip(&file.cov).zip(&file.rgba) {
-            texels.push(*c, [v[0] * sxx, v[1] * sxx, v[2] * sxz, v[3] * sxx, v[4] * sxz, v[5]], *col);
+        // Directions too: the band's vectors through D = diag(1/s, 1/s, 1).
+        let to_world = Mat3::from_diagonal(Vec3::new(1.0 / s, 1.0 / s, 1.0));
+        let has_sh = file.sh.len() == n;
+        for (i, ((c, v), col)) in centers.iter().zip(&file.cov).zip(&file.rgba).enumerate() {
+            let v = [v[0] * sxx, v[1] * sxx, v[2] * sxz, v[3] * sxx, v[4] * sxz, v[5]];
+            if has_sh {
+                texels.push_sh(*c, v, *col, &sh1_through(&to_world, &file.sh[i]));
+            } else {
+                texels.push(*c, v, *col);
+            }
         }
         if file.antialiased {
             texels.set_antialiased();
@@ -1023,6 +1217,16 @@ impl SplatCloud {
             upload_texels(ctx, tex, 0, t);
             tex
         });
+        let sh_textures = if has_sh {
+            let sh = std::mem::take(&mut texels.sh);
+            sh.map(|t| {
+                let tex = half_texture(ctx, TEX_W, tex_h);
+                upload_texels(ctx, tex, 0, &t);
+                tex
+            })
+        } else {
+            [half_texture(ctx, 1, 1); 3]
+        };
 
         let corners: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
         let quad = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&corners));
@@ -1069,12 +1273,15 @@ impl SplatCloud {
             dropped: file.dropped,
             georef: file.georef,
             antialiased: file.antialiased,
+            sh: has_sh,
+            view_colour: true,
             crop: true,
             world_lo,
             world_hi,
             crop_lo,
             crop_hi,
             textures,
+            sh_textures,
             tex_h,
             quad,
             quad_idx,
@@ -1132,8 +1339,9 @@ impl SplatCloud {
         }
     }
 
-    /// `viewport` is the view's size in physical pixels.
-    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox) {
+    /// `viewport` is the view's size in physical pixels, `front` the view
+    /// direction in viewer space (unit), for the SH bands.
+    pub fn draw(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox, front: Vec3) {
         if !self.visible {
             return;
         }
@@ -1141,7 +1349,7 @@ impl SplatCloud {
         ctx.apply_bindings(&Bindings {
             vertex_buffers: vec![self.quad, self.order],
             index_buffer: self.quad_idx,
-            images: self.textures.to_vec(),
+            images: self.textures.into_iter().chain(self.sh_textures).collect(),
         });
         ctx.apply_uniforms(UniformsSource::table(&splat_shader::Uniforms {
             mvp: *view_proj,
@@ -1150,6 +1358,8 @@ impl SplatCloud {
             clip: clip.uniforms(),
             crop_lo: if self.crop { self.crop_lo.to_array() } else { [-1.0e9; 3] },
             crop_hi: if self.crop { self.crop_hi.to_array() } else { [1.0e9; 3] },
+            view_dir: front.to_array(),
+            sh_on: if self.view_colour { 1.0 } else { 0.0 },
         }));
         // Test depth, do not write it; see `splat_pipeline`. Put back
         // straight after: with the mask off, the next frame's depth clear
@@ -1163,6 +1373,11 @@ impl SplatCloud {
         self.sort_tx = None;
         for t in self.textures {
             ctx.delete_texture(t);
+        }
+        // Without bands the three are one texture.
+        let n = if self.sh { 3 } else { 1 };
+        for t in &self.sh_textures[..n] {
+            ctx.delete_texture(*t);
         }
         ctx.delete_buffer(self.quad);
         ctx.delete_buffer(self.quad_idx);
@@ -1214,11 +1429,16 @@ mod splat_shader {
         uniform sampler2D tex_center;
         uniform sampler2D tex_cov_a;
         uniform sampler2D tex_cov_b;
+        uniform sampler2D tex_sh_r;
+        uniform sampler2D tex_sh_g;
+        uniform sampler2D tex_sh_b;
         uniform mat4 mvp;
         uniform vec2 viewport;
         uniform vec2 tex_size;
         uniform vec3 crop_lo;
         uniform vec3 crop_hi;
+        uniform vec3 view_dir;
+        uniform float sh_on;
 
         varying mediump vec4 v_color;
         varying mediump vec2 v_pos;
@@ -1251,7 +1471,8 @@ mod splat_shader {
             // never falls between pixels. Splats trained antialiased (t2.w 1)
             // get 0.1 px^2 and their opacity scaled by how much it widened
             // them (Mip-Splatting's 2-D filter), as Brush's mip draws them.
-            bool aa = t2.w > 0.5;
+            // t2.w holds flags: 1 antialiased, 2 an SH band.
+            bool aa = mod(t2.w, 2.0) > 0.5;
             highp float blur = aa ? 0.1 : 0.3;
             highp float a0 = dot(jx, S * jx);
             highp float b = dot(jx, sy);
@@ -1282,6 +1503,16 @@ mod splat_shader {
             gl_Position = vec4(clip.xy + off * 2.0 / viewport, clip.z, 1.0);
             v_pos = corner * 3.0;
 
+            if (t2.w > 1.5 && sh_on > 0.5) {
+                // The DC colour and the first SH band seen along the view
+                // direction, one for every splat under an orthographic camera.
+                highp vec4 sr = texture2D(tex_sh_r, uv);
+                highp vec4 sg = texture2D(tex_sh_g, uv);
+                highp vec4 sb = texture2D(tex_sh_b, uv);
+                highp vec3 rgb = vec3(sr.x + dot(view_dir, sr.yzw), sg.x + dot(view_dir, sg.yzw), sb.x + dot(view_dir, sb.yzw));
+                v_color = vec4(clamp(rgb, 0.0, 1.0), t1.w * comp);
+                return;
+            }
             // Colour is packed as r * 65536 + g * 256 + b: exact in a float.
             highp float p = t0.w;
             highp float cr = floor(p / 65536.0);
@@ -1305,7 +1536,7 @@ mod splat_shader {
 
     pub fn meta() -> ShaderMeta {
         ShaderMeta {
-            images: vec!["tex_center".to_string(), "tex_cov_a".to_string(), "tex_cov_b".to_string()],
+            images: ["tex_center", "tex_cov_a", "tex_cov_b", "tex_sh_r", "tex_sh_g", "tex_sh_b"].map(String::from).to_vec(),
             uniforms: UniformBlockLayout {
                 uniforms: [
                     UniformDesc::new("mvp", UniformType::Mat4),
@@ -1316,6 +1547,8 @@ mod splat_shader {
                     .chain([
                         UniformDesc::new("crop_lo", UniformType::Float3),
                         UniformDesc::new("crop_hi", UniformType::Float3),
+                        UniformDesc::new("view_dir", UniformType::Float3),
+                        UniformDesc::new("sh_on", UniformType::Float1),
                     ])
                     .collect(),
             },
@@ -1330,6 +1563,8 @@ mod splat_shader {
         pub clip: crate::raw_miniquad::ClipUniforms,
         pub crop_lo: [f32; 3],
         pub crop_hi: [f32; 3],
+        pub view_dir: [f32; 3],
+        pub sh_on: f32,
     }
 }
 
@@ -1420,7 +1655,7 @@ pub(crate) mod tests {
         let Ok(p) = std::env::var("HAIVIZ_SPLATS") else { return };
         let t = std::time::Instant::now();
         let f = read_ply(Path::new(&p)).unwrap();
-        println!("{} splats ({} dropped) read in {:?}, georef {:?}", f.local.len(), f.dropped, t.elapsed(), f.georef);
+        println!("{} splats ({} dropped, {} with an SH band) read in {:?}, georef {:?}", f.local.len(), f.dropped, f.sh.len(), t.elapsed(), f.georef);
         let t = std::time::Instant::now();
         let (lo, hi) = f.core_bounds();
         println!("core bounds {lo} .. {hi} in {:?}", t.elapsed());
@@ -1540,13 +1775,19 @@ pub(crate) mod tests {
 
     /// The same with the header's flags byte set (0x1: antialiased).
     pub(crate) fn spz_flagged(version: u32, flags: u8, rows: &[SpzRow]) -> Vec<u8> {
+        spz_sh(version, flags, 0, rows, &[])
+    }
+
+    /// The same with spherical harmonics of `degree`, `sh` the bytes of each
+    /// row (coefficients, each r, g, b).
+    pub(crate) fn spz_sh(version: u32, flags: u8, degree: u8, rows: &[SpzRow], sh: &[Vec<u8>]) -> Vec<u8> {
         use std::io::Write;
         let n = rows.len();
         let mut raw = Vec::new();
         raw.extend_from_slice(&0x5053_474e_u32.to_le_bytes());
         raw.extend_from_slice(&version.to_le_bytes());
         raw.extend_from_slice(&(n as u32).to_le_bytes());
-        raw.extend_from_slice(&[0, 12, flags, 0]);
+        raw.extend_from_slice(&[degree, 12, flags, 0]);
         for r in rows {
             for v in r.0 {
                 raw.extend_from_slice(&v.to_le_bytes()[..3]);
@@ -1556,6 +1797,7 @@ pub(crate) mod tests {
         rows.iter().for_each(|r| raw.extend_from_slice(&r.2));
         rows.iter().for_each(|r| raw.extend_from_slice(&r.3));
         rows.iter().for_each(|r| raw.extend_from_slice(&r.4));
+        sh.iter().for_each(|b| raw.extend_from_slice(b));
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(&raw).unwrap();
         gz.finish().unwrap()
@@ -1573,9 +1815,9 @@ pub(crate) mod tests {
             ([0, 0, 0], 128, [128, 128, 128], [160, 144, 144], quarter),
             ([0, 0, 0], 0, [128, 128, 128], [160, 160, 160], ident),
         ];
-        let (out, antialiased) = decode_spz(&spz(3, &rows)).unwrap();
-        assert!(!antialiased);
-        assert!(decode_spz(&spz_flagged(3, 1, &rows)).unwrap().1);
+        let SplatSet { rows: out, sh, antialiased } = decode_spz(&spz(3, &rows)).unwrap();
+        assert!(!antialiased && sh.is_empty());
+        assert!(decode_spz(&spz_flagged(3, 1, &rows)).unwrap().antialiased);
         assert_eq!(out.len(), 2, "the transparent one is dropped");
         let (p, c, col) = out[0];
         assert_eq!(p, [1.0, -2.0, 0.5]);
@@ -1590,7 +1832,7 @@ pub(crate) mod tests {
     #[test]
     fn spz_v2_rotations_are_xyz_with_w_derived() {
         let rows = vec![([0, 0, 0], 255, [128; 3], [160, 144, 144], vec![128, 128, 128])];
-        let (out, _) = decode_spz(&spz(2, &rows)).unwrap();
+        let out = decode_spz(&spz(2, &rows)).unwrap().rows;
         let c = out[0].1;
         assert!((c[0] - 1.0).abs() < 1e-3 && (c[3] - (-2.0f32).exp()).abs() < 1e-3, "{c:?}");
         let e = decode_spz(&spz(4, &rows)).err().unwrap();
@@ -1616,5 +1858,137 @@ pub(crate) mod tests {
         let p = d.join("pc.ply");
         std::fs::write(&p, b"ply\nformat binary_little_endian 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n").unwrap();
         assert!(!is_splat_ply(&p));
+    }
+
+    /// 3DGS's colour of a degree-1 splat seen along `d`: the reference.
+    fn trainer_colour(dc: [f32; 3], k: [[f32; 3]; 3], d: Vec3) -> [f32; 3] {
+        [0, 1, 2].map(|c| (0.5 + SH_C0 * dc[c] - SH_C1 * d.y * k[c][0] + SH_C1 * d.z * k[c][1] - SH_C1 * d.x * k[c][2]).clamp(0.0, 1.0))
+    }
+
+    fn directions() -> Vec<Vec3> {
+        let mut v = vec![Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y, -Vec3::Z];
+        v.extend([[0.3, -0.5, 0.8], [-0.7, 0.2, -0.1], [0.1, 0.9, 0.4]].map(|a| Vec3::from(a).normalize()));
+        v
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+        a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    /// A splat PLY whose rows have `n_rest` f_rest_ values after the 14 of
+    /// `write_ply`.
+    fn write_ply_rest(path: &Path, rows: &[Vec<f32>], n_rest: usize) {
+        let mut names: Vec<String> = ["x", "y", "z", "scale_0", "scale_1", "scale_2", "opacity", "rot_0", "rot_1", "rot_2", "rot_3", "f_dc_0", "f_dc_1", "f_dc_2"]
+            .map(String::from)
+            .to_vec();
+        names.extend((0..n_rest).map(|i| format!("f_rest_{i}")));
+        let mut h = format!("ply\nformat binary_little_endian 1.0\nelement vertex {}\n", rows.len());
+        for n in &names {
+            h += &format!("property float {n}\n");
+        }
+        h += "end_header\n";
+        let mut b = h.into_bytes();
+        for r in rows {
+            assert_eq!(r.len(), names.len());
+            for v in r {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn the_first_sh_band_is_read_and_seen_as_trainers_see_it() {
+        let d = scratch("sh");
+        let p = d.join("s.ply");
+        let dc = [0.3, -0.2, 2.5];
+        // Degree 1 (9 f_rest) and degree 3 (45): channel-major, the band's
+        // three first in each channel's run.
+        for n_rest in [9, 45] {
+            let k = n_rest / 3;
+            let rest: Vec<f32> = (0..n_rest).map(|i| if i % 2 == 0 { 0.05 } else { -0.07 } * (1 + i % 7) as f32).collect();
+            let mut row = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, dc[0], dc[1], dc[2]];
+            row.extend(&rest);
+            write_ply_rest(&p, &[row], n_rest);
+            let f = read_ply(&p).unwrap();
+            assert_eq!(f.sh.len(), 1, "{n_rest}");
+            let band = [0, 1, 2].map(|c| [0, 1, 2].map(|j| rest[c * k + j]));
+            for dir in directions() {
+                let (got, want) = (sh1_colour(&f.sh[0], dir), trainer_colour(dc, band, dir));
+                assert!(close(got, want, 1e-6), "{n_rest} {dir}: {got:?} {want:?}");
+            }
+            // The DC colour stays the fallback, clamped: blue is 0.5 + C0·2.5 > 1.
+            assert_eq!(f.rgba[0][2], 255);
+        }
+        // Without f_rest, no band.
+        write_ply(&p, &[[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3]]);
+        assert!(read_ply(&p).unwrap().sh.is_empty());
+    }
+
+    #[test]
+    fn sh_bands_turn_with_the_splats() {
+        // A turn and a scale of 2: the colour seen along a direction in the
+        // file's frame is the colour seen along its image.
+        let l = Mat3::from_quat(Quat::from_euler(glam::EulerRot::ZXY, 0.7, -0.4, 1.9)) * 2.0;
+        let band = [[0.2, -0.4, 0.1], [0.0, 0.3, -0.25], [-0.15, 0.05, 0.35]];
+        let sh = sh1([0.1, -0.3, 0.2], band);
+        let turned = sh1_through(&l, &sh);
+        for d in directions() {
+            let (a, b) = (sh1_colour(&sh, d), sh1_colour(&turned, (l * d).normalize()));
+            assert!(close(a, b, 1e-5), "{d}: {a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn spz_keeps_the_first_band() {
+        let ident = (3u32 << 30).to_le_bytes().to_vec();
+        let row = ([0, 0, 0], 255, [128, 160, 96], [160, 144, 144], ident);
+        // Degree 1 and 2 (8 coefficients a channel: the band is the first 3).
+        for degree in [1u8, 2] {
+            let dim = if degree == 1 { 3 } else { 8 };
+            let bytes: Vec<u8> = (0..3 * dim).map(|i| (100 + 7 * i) as u8).collect();
+            let set = decode_spz(&spz_sh(3, 0, degree, std::slice::from_ref(&row), std::slice::from_ref(&bytes))).unwrap();
+            assert_eq!(set.sh.len(), 1);
+            let dc = [128u8, 160, 96].map(|c| (c as f32 / 255.0 - 0.5) / 0.15);
+            let band = [0, 1, 2].map(|c| [0, 1, 2].map(|j| (bytes[3 * j + c] as f32 - 128.0) / 128.0));
+            for d in directions() {
+                let (got, want) = (sh1_colour(&set.sh[0], d), trainer_colour(dc, band, d));
+                assert!(close(got, want, 1e-6), "degree {degree} {d}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn texels_with_and_without_bands_share_one_layout() {
+        let sh = sh1([0.0; 3], [[0.1; 3]; 3]);
+        let mut a = one([0.0; 3], ROUND, 255);
+        let mut b = SplatTexels::default();
+        b.push_sh([1.0, 0.0, 0.0], ROUND, [1, 2, 3, 255], &sh);
+        b.push([2.0, 0.0, 0.0], ROUND, [1, 2, 3, 255]);
+        a.append(b);
+        a.set_antialiased();
+        assert_eq!(a.len(), 3);
+        assert!(a.sh.iter().all(|c| c.len() == 3));
+        assert_eq!(a.t2.iter().map(|t| t[3]).collect::<Vec<_>>(), [1.0, 3.0, 1.0]);
+        assert_eq!([a.sh[0][0], a.sh[0][1], a.sh[0][2]], [[0.0; 4], sh[0], [0.0; 4]]);
+        // Point Info reads the antialiased bit alone.
+        let mut c = Vec::new();
+        let mut t = SplatTexels::default();
+        t.push_sh([0.0; 3], ROUND, [255; 4], &sh);
+        t.set_antialiased();
+        ray_candidates(&t, Vec3::new(0.0, 0.0, 10.0), DOWN, 1.0, ClipBox::OPEN, None, &mut c);
+        let mut c2 = Vec::new();
+        ray_candidates(&one([0.0; 3], ROUND, 255).tap_aa(), Vec3::new(0.0, 0.0, 10.0), DOWN, 1.0, ClipBox::OPEN, None, &mut c2);
+        assert_eq!(c, c2);
+    }
+
+    trait TapAa {
+        fn tap_aa(self) -> Self;
+    }
+    impl TapAa for SplatTexels {
+        fn tap_aa(mut self) -> Self {
+            self.set_antialiased();
+            self
+        }
     }
 }

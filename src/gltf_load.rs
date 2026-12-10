@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use glam::{DMat3, DMat4, DQuat, DVec3, Mat3, Quat, Vec3};
 use serde_json::Value;
 
-use crate::splats::{self, SplatRow, SplatTexels};
+use crate::splats::{self, SplatSet, SplatTexels};
 
 /// The fixed rotation 3D Tiles puts between glTF's y-up and the tileset's
 /// z-up: glTF (x, y, z) lands at (x, −z, y).
@@ -440,14 +440,23 @@ struct Attr {
 }
 
 /// Splats through the full transform: centres into viewer space, covariances
-/// through its linear part.
-fn splats_to_viewer(rows: &[SplatRow], full: &DMat4, origin: DVec3) -> SplatTexels {
+/// and the SH bands' vectors through its linear part.
+fn splats_to_viewer(set: &SplatSet, full: &DMat4, origin: DVec3) -> SplatTexels {
     let l = DMat3::from_mat4(*full);
     let l = Mat3::from_cols(l.x_axis.as_vec3(), l.y_axis.as_vec3(), l.z_axis.as_vec3());
+    let has_sh = set.sh.len() == set.rows.len();
     let mut out = SplatTexels::default();
-    for (p, v, c) in rows {
+    for (i, (p, v, c)) in set.rows.iter().enumerate() {
         let w = full.transform_point3(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)) - origin;
-        out.push([w.x as f32, w.y as f32, w.z as f32], splats::transform_covariance(&l, *v), *c);
+        let (w, v) = ([w.x as f32, w.y as f32, w.z as f32], splats::transform_covariance(&l, *v));
+        if has_sh {
+            out.push_sh(w, v, *c, &splats::sh1_through(&l, &set.sh[i]));
+        } else {
+            out.push(w, v, *c);
+        }
+    }
+    if set.antialiased {
+        out.set_antialiased();
     }
     out
 }
@@ -724,10 +733,12 @@ impl<'a> Gltf<'a> {
 
     /// The splats of a `KHR_gaussian_splatting` primitive, in accessor space;
     /// `None` for any other primitive. SPZ-compressed under either name the
-    /// extension has had, or plain accessors.
-    /// A splat primitive's splats, and whether they were trained antialiased
-    /// (SPZ's flag; plain accessors cannot say).
-    fn gaussian_splats(&self, prim: &Value) -> Result<Option<(Vec<SplatRow>, bool)>, String> {
+    /// extension has had, or plain accessors. With their first SH band where
+    /// they have one (plain accessors: `SH_DEGREE_1_COEF_0..2`, not for a
+    /// linear colour space, whose sum would need converting after the band),
+    /// and whether they were trained antialiased (SPZ's flag; plain accessors
+    /// cannot say).
+    fn gaussian_splats(&self, prim: &Value) -> Result<Option<SplatSet>, String> {
         let prim_ext = prim.get("extensions");
         let gs = prim_ext.and_then(|e| e.get("KHR_gaussian_splatting"));
         let is_spz = |k: &str| k.starts_with("KHR_gaussian_splatting_compression_spz") || k == "KHR_spz_gaussian_splats_compression";
@@ -760,6 +771,7 @@ impl<'a> Gltf<'a> {
         let (scale, rot) = (scale.unwrap(), rot.unwrap());
         let opacity = attr("OPACITY")?.filter(|a| a.len() == n);
         let dc = attr("SH_DEGREE_0_COEF_0")?.filter(|a| a.len() == n);
+        let band = [attr("SH_DEGREE_1_COEF_0")?, attr("SH_DEGREE_1_COEF_1")?, attr("SH_DEGREE_1_COEF_2")?];
         let color = usize_of(attrs, "COLOR_0").map(|i| self.accessor(i)).transpose()?.filter(|a| a.len() == n);
         // Unnormalised bytes say 255 where they mean 1.
         let color_div = match &color {
@@ -770,7 +782,12 @@ impl<'a> Gltf<'a> {
         // a log scale can be negative, and real splats are mostly under 1 m.
         let log_scale = scale.data.iter().any(|&v| v < 0.0);
         let linear = gs.get("colorSpace").and_then(Value::as_str).is_some_and(|c| c.starts_with("lin"));
-        let mut rows = Vec::with_capacity(n);
+        let band = match band {
+            [Some(a), Some(b), Some(c)] if dc.is_some() && !linear && [&a, &b, &c].iter().all(|x| x.len() == n) => Some([a, b, c]),
+            _ => None,
+        };
+        let mut out = SplatSet::default();
+        let rows = &mut out.rows;
         for i in 0..n {
             let c = color.as_ref().map(|c| c.get::<4>(i, [1.0; 4]).map(|v| v / color_div));
             let alpha = match (&opacity, c) {
@@ -790,6 +807,11 @@ impl<'a> Gltf<'a> {
             let s = Vec3::from(scale.get::<3>(i, [0.0; 3]));
             let s = if log_scale { s.exp() } else { s };
             let q = rot.get::<4>(i, [0.0, 0.0, 0.0, 1.0]);
+            if let (Some(d), Some(b)) = (&dc, &band) {
+                // b[j] holds coefficient j for r, g, b.
+                let k = b.each_ref().map(|a| a.get::<3>(i, [0.0; 3]));
+                out.sh.push(splats::sh1(d.get::<3>(i, [0.0; 3]), [0, 1, 2].map(|c| [k[0][c], k[1][c], k[2][c]])));
+            }
             rows.push((
                 pos.get::<3>(i, [0.0; 3]),
                 splats::covariance(s, Quat::from_xyzw(q[0], q[1], q[2], q[3])),
@@ -801,7 +823,7 @@ impl<'a> Gltf<'a> {
                 ],
             ));
         }
-        Ok(Some((rows, false)))
+        Ok(Some(out))
     }
 
     /// `COLOR_0` as sRGB bytes (glTF stores it linear), or white.
@@ -849,12 +871,8 @@ impl<'a> Gltf<'a> {
                 if prim.get("extensions").and_then(|e| e.get("KHR_draco_mesh_compression")).is_some() {
                     return Err("KHR_draco_mesh_compression is not supported".into());
                 }
-                if let Some((rows, antialiased)) = self.gaussian_splats(prim)? {
-                    let mut t = splats_to_viewer(&rows, &full, origin);
-                    if antialiased {
-                        t.set_antialiased();
-                    }
-                    out.splats.push(t);
+                if let Some(set) = self.gaussian_splats(prim)? {
+                    out.splats.push(splats_to_viewer(&set, &full, origin));
                     continue;
                 }
                 // 0 is POINTS; 4, 5 and 6 are triangles, strips and fans.
@@ -1282,6 +1300,44 @@ mod tests {
         // Scales 1, e⁻¹, e⁻²: the z variance stays on z through both turns.
         let (t1, t2) = (m.splats[0].t1[0], m.splats[0].t2[0]);
         assert!((t1[0] - 1.0).abs() < 1e-5 && (t2[0] - (-2.0f32).exp()).abs() < 1e-5 && (t2[2] - (-4.0f32).exp()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn plain_splat_accessors_bring_their_first_sh_band_into_viewer_space() {
+        // One splat with DC (0.1, −0.2, 0.3) and its first band, y-up: the
+        // colour seen along a direction in the glTF's frame is the colour
+        // the viewer shows looking along its z-up image.
+        let band: [[f32; 3]; 3] = [[0.2, -0.1, 0.05], [-0.3, 0.25, 0.0], [0.15, 0.1, -0.2]]; // [coef][channel]
+        let mut floats: Vec<f32> = vec![1.0, 2.0, 3.0, 0.0, -1.0, -2.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.1, -0.2, 0.3];
+        floats.extend(band.iter().flatten());
+        let bin: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"mode":0,"attributes":{"POSITION":0,"KHR_gaussian_splatting:SCALE":1,
+              "KHR_gaussian_splatting:ROTATION":2,"KHR_gaussian_splatting:OPACITY":3,"KHR_gaussian_splatting:SH_DEGREE_0_COEF_0":4,
+              "KHR_gaussian_splatting:SH_DEGREE_1_COEF_0":5,"KHR_gaussian_splatting:SH_DEGREE_1_COEF_1":6,
+              "KHR_gaussian_splatting:SH_DEGREE_1_COEF_2":7},"extensions":{"KHR_gaussian_splatting":{}}}]}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},
+                         {"bufferView":0,"byteOffset":12,"componentType":5126,"count":1,"type":"VEC3"},
+                         {"bufferView":0,"byteOffset":24,"componentType":5126,"count":1,"type":"VEC4"},
+                         {"bufferView":0,"byteOffset":40,"componentType":5126,"count":1,"type":"SCALAR"},
+                         {"bufferView":0,"byteOffset":44,"componentType":5126,"count":1,"type":"VEC3"},
+                         {"bufferView":0,"byteOffset":56,"componentType":5126,"count":1,"type":"VEC3"},
+                         {"bufferView":0,"byteOffset":68,"componentType":5126,"count":1,"type":"VEC3"},
+                         {"bufferView":0,"byteOffset":80,"componentType":5126,"count":1,"type":"VEC3"}],
+            "bufferViews":[{"buffer":0,"byteLength":92}],"buffers":[{"byteLength":92}]}"#;
+        let m = decode_content(&glb(json, &bin), Path::new("."), &DMat4::IDENTITY, [0.0; 3]).unwrap();
+        let s = &m.splats[0];
+        assert!(s.has_sh() && s.t2[0][3] == 2.0);
+        let sh = [s.sh[0][0], s.sh[1][0], s.sh[2][0]];
+        let (c0, c1) = (0.282_094_8f32, 0.488_602_5f32);
+        let dc = [0.1f32, -0.2, 0.3];
+        for d in [[0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, -1.0, 0.0], [0.48, 0.6, -0.64]] {
+            let d = Vec3::from(d);
+            let want = [0, 1, 2].map(|c| (0.5 + c0 * dc[c] - c1 * d.y * band[0][c] + c1 * d.z * band[1][c] - c1 * d.x * band[2][c]).clamp(0.0, 1.0));
+            // y-up (x, y, z) is z-up (x, −z, y).
+            let got = splats::sh1_colour(&sh, Vec3::new(d.x, -d.z, d.y));
+            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5), "{d}: {got:?} {want:?}");
+        }
     }
 
     #[test]

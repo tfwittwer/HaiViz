@@ -999,7 +999,7 @@ impl Tileset {
             }
         }
         let start = start?;
-        self.atlas.as_ref().unwrap().upload(ctx, start, sp);
+        self.atlas.as_mut().unwrap().upload(ctx, start, sp);
         Some(start)
     }
 
@@ -1163,11 +1163,12 @@ impl Tileset {
 
     /// Draw the splats of the tiles on screen, blended over everything drawn
     /// so far. `viewport` is the view's size in physical pixels.
-    pub fn draw_splats(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox) {
+    /// `front` is the view direction in viewer space, for the SH bands.
+    pub fn draw_splats(&self, ctx: &mut dyn RenderingBackend, view_proj: &glam::Mat4, viewport: (f32, f32), clip: ClipBox, front: glam::Vec3) {
         if let Some(atlas) = &self.atlas
             && self.visible
         {
-            atlas.draw(ctx, view_proj, viewport, clip);
+            atlas.draw(ctx, view_proj, viewport, clip, front);
         }
     }
 

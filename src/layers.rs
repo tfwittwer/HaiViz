@@ -290,10 +290,10 @@ impl Layers {
         }
         // Splats last: they blend over everything opaque.
         for t in &self.tilesets {
-            t.draw_splats(ctx, view_proj, (vp.2 as f32, vp.3 as f32), clip);
+            t.draw_splats(ctx, view_proj, (vp.2 as f32, vp.3 as f32), clip, front);
         }
         for s in &self.splats {
-            s.draw(ctx, view_proj, (vp.2 as f32, vp.3 as f32), clip);
+            s.draw(ctx, view_proj, (vp.2 as f32, vp.3 as f32), clip, front);
         }
         ctx.end_render_pass();
     }
@@ -416,15 +416,23 @@ impl Layers {
                 None => ", file coordinates".to_string(),
             };
             let mip = if s.antialiased { ", antialiased" } else { "" };
-            ui.label(format!("  {:.2} M splats{mip}{placed}", s.count as f64 / 1e6)).on_hover_text(format!(
-                "{} fully transparent splats skipped{}",
+            let band = if s.sh { ", SH 1" } else { "" };
+            ui.label(format!("  {:.2} M splats{mip}{band}{placed}", s.count as f64 / 1e6)).on_hover_text(format!(
+                "{} fully transparent splats skipped{}{}",
                 s.dropped,
                 if s.antialiased {
                     "\nTrained antialiased (Mip-Splatting's 2-D filter, the PLY's SplatRenderMode: mip) and drawn so"
                 } else {
                     ""
-                }
+                },
+                if s.sh { "\nView-dependent colour: the first spherical-harmonic band (higher bands left out)" } else { "" }
             ));
+            if s.sh {
+                ui.checkbox(&mut s.view_colour, "View-dependent colour").on_hover_text(
+                    "The splats' first spherical-harmonic band, seen along the view direction. \
+                     Off: the base colour alone, as before HaiViz 0.7.1.",
+                );
+            }
             ui.checkbox(&mut s.crop, "Crop floaters").on_hover_text(
                 "Hide splats centred well outside the scene: the large faint background splats \
                  training leaves around it, which an orthographic view puts in front of everything.",
