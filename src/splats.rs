@@ -97,13 +97,20 @@ pub fn sh1_through(l: &Mat3, sh: &Sh1) -> Sh1 {
 /// [`Sh1`]'s colour seen along `d` (unit), clamped, as the shader computes it.
 #[cfg(test)]
 pub fn sh1_colour(sh: &Sh1, d: Vec3) -> [f32; 3] {
-    sh.map(|t| (t[0] + d.dot(Vec3::new(t[1], t[2], t[3]))).clamp(0.0, 1.0))
+    sh.map(|t| (t[0] + d.dot(Vec3::new(t[1], t[2], t[3]))).max(0.0))
 }
 
-/// Flags in the fourth component of [`SplatTexels::t2`]: trained antialiased.
+/// Flags in the low two bits of [`SplatTexels::t2`]'s fourth component:
+/// trained antialiased.
 const FLAG_AA: u32 = 1;
 /// Has a first SH band in [`SplatTexels::sh`].
 const FLAG_SH: u32 = 2;
+/// Colour channels in the texels: 12 bits each, steps of 1/1024 from 0 to
+/// just under 4. Trainers clamp a splat's colour at 0 only; the over-bright
+/// ones (above 1, 59 % of a Brush drone model's) add up to the light ballast
+/// and gravel they were trained on.
+const COLOUR_STEP: f32 = 1024.0;
+const COLOUR_MAX: u32 = 4095;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Georef {
@@ -160,7 +167,8 @@ pub struct SplatFile {
     pub local: Vec<[f32; 3]>,
     /// Upper triangle of the 3D covariance: xx, xy, xz, yy, yz, zz.
     pub cov: Vec<[f32; 6]>,
-    pub rgba: Vec<[u8; 4]>,
+    /// Colour and alpha as [`SplatRow`]'s.
+    pub rgba: Vec<[f32; 4]>,
     /// The first SH band, one per splat; empty when the PLY has none.
     pub sh: Vec<Sh1>,
     /// Splats skipped as fully transparent.
@@ -303,10 +311,10 @@ fn read_header(r: &mut impl BufRead) -> Result<(Vec<PlyElement>, Vec<String>), S
     Ok((elements, comments))
 }
 
-/// One decoded splat: centre, covariance, colour.
-/// One splat: centre, covariance (xx, xy, xz, yy, yz, zz) and sRGB colour
-/// with linear alpha.
-pub type SplatRow = ([f32; 3], [f32; 6], [u8; 4]);
+/// One splat: centre, covariance (xx, xy, xz, yy, yz, zz) and colour: red,
+/// green and blue as trainers have them (sRGB, at least 0, not clamped at 1:
+/// 0.5 + C0·DC), alpha linear in 0..1.
+pub type SplatRow = ([f32; 3], [f32; 6], [f32; 4]);
 
 /// Σ = (R S)(R S)ᵀ, as its upper triangle. `scale` is linear, not log.
 pub fn covariance(scale: Vec3, q: Quat) -> [f32; 6] {
@@ -325,10 +333,12 @@ pub fn transform_covariance(l: &Mat3, v: [f32; 6]) -> [f32; 6] {
 
 /// Splats in the layout the shader reads: three texels each, and three more
 /// for the first SH band.
-/// `t0` = centre (viewer space) and colour packed as r·65536 + g·256 + b;
-/// `t1` = xx, xy, xz, alpha; `t2` = yy, yz, zz, and flags: 1 for a splat
-/// trained antialiased (0 classic), + 2 for one with an SH band. `sh` = the
-/// band per channel ([`Sh1`], viewer space): empty when no splat has one,
+/// `t0` = centre (viewer space) and red and green, 12 bits each, packed as
+/// r·4096 + g; `t1` = xx, xy, xz, alpha; `t2` = yy, yz, zz, and blue and the
+/// flags as b·4 + flags, the flags 1 for a splat trained antialiased (0
+/// classic) plus 2 for one with an SH band. A channel's 12 bits are its colour
+/// in steps of 1/1024 (`COLOUR_STEP`), so 1 is exact and colours up to 4 fit. `sh` =
+/// the band per channel ([`Sh1`], viewer space): empty when no splat has one,
 /// else one per splat (zeros where the flag is off).
 #[derive(Default)]
 pub struct SplatTexels {
@@ -349,12 +359,11 @@ impl SplatTexels {
     pub fn has_sh(&self) -> bool {
         !self.sh[0].is_empty()
     }
-    pub fn push(&mut self, center: [f32; 3], v: [f32; 6], rgba: [u8; 4]) {
-        let [r, g, b, a] = rgba;
-        let packed = r as f32 * 65536.0 + g as f32 * 256.0 + b as f32;
-        self.t0.push([center[0], center[1], center[2], packed]);
-        self.t1.push([v[0], v[1], v[2], a as f32 / 255.0]);
-        self.t2.push([v[3], v[4], v[5], 0.0]);
+    pub fn push(&mut self, center: [f32; 3], v: [f32; 6], rgba: [f32; 4]) {
+        let [r, g, b] = [rgba[0], rgba[1], rgba[2]].map(|c| ((c.max(0.0) * COLOUR_STEP).round() as u32).min(COLOUR_MAX));
+        self.t0.push([center[0], center[1], center[2], (r * 4096 + g) as f32]);
+        self.t1.push([v[0], v[1], v[2], rgba[3]]);
+        self.t2.push([v[3], v[4], v[5], (b * 4) as f32]);
         if self.has_sh() {
             for c in &mut self.sh {
                 c.push([0.0; 4]);
@@ -362,8 +371,8 @@ impl SplatTexels {
         }
     }
     /// [`push`](Self::push) with the splat's first SH band (viewer space);
-    /// `rgba` is still its DC colour, for Point Info and the band's absence.
-    pub fn push_sh(&mut self, center: [f32; 3], v: [f32; 6], rgba: [u8; 4], sh: &Sh1) {
+    /// `rgba` is still its DC colour, for the band's absence.
+    pub fn push_sh(&mut self, center: [f32; 3], v: [f32; 6], rgba: [f32; 4], sh: &Sh1) {
         let i = self.t0.len();
         self.push(center, v, rgba);
         // The first band: zeros for the splats before it.
@@ -371,12 +380,12 @@ impl SplatTexels {
             c.resize(i + 1, [0.0; 4]);
             c[i] = *t;
         }
-        self.t2[i][3] = (flags(self.t2[i][3]) | FLAG_SH) as f32;
+        self.t2[i][3] = with_flag(self.t2[i][3], FLAG_SH);
     }
     /// Mark every splat as trained antialiased.
     pub fn set_antialiased(&mut self) {
         for t in &mut self.t2 {
-            t[3] = (flags(t[3]) | FLAG_AA) as f32;
+            t[3] = with_flag(t[3], FLAG_AA);
         }
     }
     pub fn append(&mut self, mut other: SplatTexels) {
@@ -396,11 +405,23 @@ impl SplatTexels {
             a.append(b);
         }
     }
+
+    /// Splat `i`'s colour as the texels hold it (without its band).
+    #[cfg(test)]
+    pub fn colour(&self, i: usize) -> [f32; 3] {
+        let (rg, b) = (self.t0[i][3] as u32, self.t2[i][3] as u32 >> 2);
+        [rg >> 12, rg & 4095, b].map(|q| q as f32 / COLOUR_STEP)
+    }
 }
 
 /// The flags of a `t2` texel's fourth component.
 fn flags(w: f32) -> u32 {
-    w as u32
+    w as u32 & 3
+}
+
+/// A `t2` texel's fourth component with `flag` set, its colour kept.
+fn with_flag(w: f32, flag: u32) -> f32 {
+    (w as u32 | flag) as f32
 }
 
 /// Decoded splats in their file's frame: one row each, their first SH band
@@ -494,13 +515,13 @@ pub fn decode_spz(gz: &[u8]) -> Result<SplatSet, String> {
             };
             // Colour is the DC coefficient over a fixed range: f = (c − ½)/0.15.
             let dc = [0, 1, 2].map(|k| (color[3 * i + k] as f32 / 255.0 - 0.5) / 0.15);
-            let rgb = dc.map(|f| ((0.5 + SH_C0 * f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            let rgb = dc.map(|f| (0.5 + SH_C0 * f).max(0.0));
             let sh = (sh_dim > 0).then(|| {
                 let b = &shb[3 * sh_dim * i..];
                 let k = |j: usize, c: usize| (b[3 * j + c] as f32 - 128.0) / 128.0;
                 sh1(dc, [0, 1, 2].map(|c| [k(0, c), k(1, c), k(2, c)]))
             });
-            Some(((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], a]), sh))
+            Some(((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], a as f32 / 255.0]), sh))
         })
         .collect();
     let mut out = SplatSet { antialiased, ..Default::default() };
@@ -587,12 +608,12 @@ pub fn read_ply(path: &Path) -> Result<SplatFile, String> {
                 let s = Vec3::new(g(scale[0]).exp(), g(scale[1]).exp(), g(scale[2]).exp());
                 let q = Quat::from_xyzw(g(rot[1]), g(rot[2]), g(rot[3]), g(rot[0]));
                 let rgb = match (dc, rgb8) {
-                    (Some(dc), _) => [0, 1, 2].map(|k| ((0.5 + SH_C0 * g(dc[k])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8),
-                    (None, Some(c8)) => [0, 1, 2].map(|k| g(c8[k]).clamp(0.0, 255.0) as u8),
-                    _ => [200, 200, 200],
+                    (Some(dc), _) => [0, 1, 2].map(|k| (0.5 + SH_C0 * g(dc[k])).max(0.0)),
+                    (None, Some(c8)) => [0, 1, 2].map(|k| g(c8[k]).clamp(0.0, 255.0) / 255.0),
+                    _ => [200.0 / 255.0; 3],
                 };
                 let band = dc.zip(rest).map(|(dc, k)| sh1(dc.map(g), k.map(|c| c.map(g))));
-                Some(((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], (alpha * 255.0 + 0.5) as u8]), band))
+                Some(((p, covariance(s, q), [rgb[0], rgb[1], rgb[2], alpha]), band))
             })
             .collect();
         for row in rows {
@@ -1407,11 +1428,8 @@ fn splat_pipeline(ctx: &mut dyn RenderingBackend) -> Pipeline {
             depth_test: Comparison::LessOrEqual,
             depth_write: true,
             cull_face: CullFace::Nothing,
-            color_blend: Some(BlendState::new(
-                Equation::Add,
-                BlendFactor::Value(BlendValue::SourceAlpha),
-                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
-            )),
+            // Premultiplied colour (see the fragment shader).
+            color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::OneMinusValue(BlendValue::SourceAlpha))),
             // Leave the framebuffer's alpha alone.
             alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
             ..Default::default()
@@ -1471,8 +1489,9 @@ mod splat_shader {
             // never falls between pixels. Splats trained antialiased (t2.w 1)
             // get 0.1 px^2 and their opacity scaled by how much it widened
             // them (Mip-Splatting's 2-D filter), as Brush's mip draws them.
-            // t2.w holds flags: 1 antialiased, 2 an SH band.
-            bool aa = mod(t2.w, 2.0) > 0.5;
+            // t2.w holds blue * 4 + flags: 1 antialiased, 2 an SH band.
+            highp float fl = mod(t2.w, 4.0);
+            bool aa = mod(fl, 2.0) > 0.5;
             highp float blur = aa ? 0.1 : 0.3;
             highp float a0 = dot(jx, S * jx);
             highp float b = dot(jx, sy);
@@ -1503,22 +1522,23 @@ mod splat_shader {
             gl_Position = vec4(clip.xy + off * 2.0 / viewport, clip.z, 1.0);
             v_pos = corner * 3.0;
 
-            if (t2.w > 1.5 && sh_on > 0.5) {
+            if (fl > 1.5 && sh_on > 0.5) {
                 // The DC colour and the first SH band seen along the view
                 // direction, one for every splat under an orthographic camera.
                 highp vec4 sr = texture2D(tex_sh_r, uv);
                 highp vec4 sg = texture2D(tex_sh_g, uv);
                 highp vec4 sb = texture2D(tex_sh_b, uv);
                 highp vec3 rgb = vec3(sr.x + dot(view_dir, sr.yzw), sg.x + dot(view_dir, sg.yzw), sb.x + dot(view_dir, sb.yzw));
-                v_color = vec4(clamp(rgb, 0.0, 1.0), t1.w * comp);
+                // Clamped at 0 only, as trainers do: see FRAGMENT.
+                v_color = vec4(max(rgb, 0.0), t1.w * comp);
                 return;
             }
-            // Colour is packed as r * 65536 + g * 256 + b: exact in a float.
-            highp float p = t0.w;
-            highp float cr = floor(p / 65536.0);
-            highp float cg = floor((p - cr * 65536.0) / 256.0);
-            highp float cb = p - cr * 65536.0 - cg * 256.0;
-            v_color = vec4(cr / 255.0, cg / 255.0, cb / 255.0, t1.w * comp);
+            // Red and green packed as r * 4096 + g, blue in t2.w above the
+            // flags, 12 bits each in steps of 1/1024: exact in a float.
+            highp float cr = floor(t0.w / 4096.0);
+            highp float cg = t0.w - cr * 4096.0;
+            highp float cb = floor(t2.w / 4.0);
+            v_color = vec4(vec3(cr, cg, cb) / 1024.0, t1.w * comp);
         }"#);
 
     pub const FRAGMENT: &str = r#"#version 100
@@ -1531,7 +1551,12 @@ mod splat_shader {
             if (r2 > 9.0) discard;
             float a = v_color.a * exp(-0.5 * r2);
             if (a < 1.0 / 255.0) discard;
-            gl_FragColor = vec4(v_color.rgb, a);
+            // Premultiplied, so a colour above 1 keeps what it adds: an 8-bit
+            // target clamps what a fragment writes, and colour times alpha
+            // stays under 1 where the colour alone does not. Trainers blend
+            // such colours unclamped, and drawn clamped a drone model came
+            // out 18 grey levels darker than they render it.
+            gl_FragColor = vec4(v_color.rgb * a, a);
         }"#;
 
     pub fn meta() -> ShaderMeta {
@@ -1618,9 +1643,9 @@ pub(crate) mod tests {
         assert!((c[3] - 1.0).abs() < 1e-5, "yy {c:?}");
         assert!((c[0] - (-4.0f32).exp()).abs() < 1e-5, "xx {c:?}");
         assert!(c[1].abs() < 1e-5);
-        assert_eq!(f.rgba[0][3], 128);
-        assert_eq!(f.rgba[0][0], 128); // 0.5 + C0·0
-        assert_eq!(f.rgba[0][2], 0); // clamped
+        assert_eq!(f.rgba[0][3], 0.5);
+        assert_eq!(f.rgba[0][0], 0.5); // 0.5 + C0·0
+        assert_eq!(f.rgba[0][2], 0.0); // clamped at 0
         assert_eq!(f.georef, Georef::IDENTITY);
         assert!(!f.antialiased);
     }
@@ -1667,7 +1692,7 @@ pub(crate) mod tests {
 
     fn one(center: [f32; 3], cov: [f32; 6], alpha: u8) -> SplatTexels {
         let mut t = SplatTexels::default();
-        t.push(center, cov, [255, 255, 255, alpha]);
+        t.push(center, cov, [1.0, 1.0, 1.0, alpha as f32 / 255.0]);
         t
     }
 
@@ -1822,8 +1847,8 @@ pub(crate) mod tests {
         let (p, c, col) = out[0];
         assert_eq!(p, [1.0, -2.0, 0.5]);
         assert!((c[0] - 1.0).abs() < 1e-5 && (c[3] - (-2.0f32).exp()).abs() < 1e-5 && c[1].abs() < 1e-6);
-        assert_eq!(col[3], 255);
-        assert!(col[0] > 250 && (126..=129).contains(&col[1]) && col[2] < 15, "{col:?}");
+        assert_eq!(col[3], 1.0);
+        assert!(col[0] > 0.98 && (0.49..=0.51).contains(&col[1]) && col[2] < 0.06, "{col:?}");
         // Turned a quarter about z, x and y trade variances.
         let (_, c, _) = out[1];
         assert!((c[0] - (-2.0f32).exp()).abs() < 1e-3 && (c[3] - 1.0).abs() < 1e-3, "{c:?}");
@@ -1862,7 +1887,7 @@ pub(crate) mod tests {
 
     /// 3DGS's colour of a degree-1 splat seen along `d`: the reference.
     fn trainer_colour(dc: [f32; 3], k: [[f32; 3]; 3], d: Vec3) -> [f32; 3] {
-        [0, 1, 2].map(|c| (0.5 + SH_C0 * dc[c] - SH_C1 * d.y * k[c][0] + SH_C1 * d.z * k[c][1] - SH_C1 * d.x * k[c][2]).clamp(0.0, 1.0))
+        [0, 1, 2].map(|c| (0.5 + SH_C0 * dc[c] - SH_C1 * d.y * k[c][0] + SH_C1 * d.z * k[c][1] - SH_C1 * d.x * k[c][2]).max(0.0))
     }
 
     fn directions() -> Vec<Vec3> {
@@ -1917,8 +1942,9 @@ pub(crate) mod tests {
                 let (got, want) = (sh1_colour(&f.sh[0], dir), trainer_colour(dc, band, dir));
                 assert!(close(got, want, 1e-6), "{n_rest} {dir}: {got:?} {want:?}");
             }
-            // The DC colour stays the fallback, clamped: blue is 0.5 + C0·2.5 > 1.
-            assert_eq!(f.rgba[0][2], 255);
+            // The DC colour stays the fallback, as trainers have it: blue is
+            // 0.5 + C0·2.5, above 1 and not clamped.
+            assert_eq!(f.rgba[0][2], 0.5 + SH_C0 * 2.5);
         }
         // Without f_rest, no band.
         write_ply(&p, &[[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3]]);
@@ -1959,22 +1985,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn colours_above_one_are_kept_as_trainers_have_them() {
+        // Brush leaves most of a drone model's splats brighter than 1: light
+        // gravel is many faint over-bright splats. Only negatives are cut.
+        let mut t = SplatTexels::default();
+        for (k, c) in [[0.0, 1.0, 1.25], [2.0, 3.5, 0.5 / 1024.0], [-0.3, 4.2, f32::NAN], [1.0 / 3.0, 0.999, 255.0 / 1024.0]].into_iter().enumerate() {
+            t.push([k as f32; 3], ROUND, [c[0], c[1], c[2], 0.25]);
+        }
+        t.set_antialiased();
+        assert_eq!(t.colour(0), [0.0, 1.0, 1.25]);
+        assert_eq!(t.colour(1), [2.0, 3.5, 1.0 / 1024.0]);
+        // Below 0 is 0, above the 12 bits the largest step, NaN 0.
+        assert_eq!(t.colour(2), [0.0, 4095.0 / 1024.0, 0.0]);
+        assert!(close(t.colour(3), [1.0 / 3.0, 0.999, 255.0 / 1024.0], 0.5 / 1024.0));
+        assert!(t.t1.iter().all(|t| t[3] == 0.25) && t.t2.iter().all(|t| flags(t[3]) == FLAG_AA));
+        // Every packed value is an integer a float holds exactly.
+        assert!(t.t0.iter().chain(&t.t2).all(|v| v[3] == v[3].trunc() && v[3] < (1 << 24) as f32));
+        // From a PLY: the DC colour as is, above 1 too.
+        let p = scratch("bright").join("a.ply");
+        write_ply(&p, &[[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 5.0, -2.0, 0.0]]);
+        let f = read_ply(&p).unwrap();
+        assert_eq!(&f.rgba[0][..3], &[0.5 + SH_C0 * 5.0, 0.0, 0.5]);
+    }
+
+    #[test]
     fn texels_with_and_without_bands_share_one_layout() {
         let sh = sh1([0.0; 3], [[0.1; 3]; 3]);
         let mut a = one([0.0; 3], ROUND, 255);
         let mut b = SplatTexels::default();
-        b.push_sh([1.0, 0.0, 0.0], ROUND, [1, 2, 3, 255], &sh);
-        b.push([2.0, 0.0, 0.0], ROUND, [1, 2, 3, 255]);
+        b.push_sh([1.0, 0.0, 0.0], ROUND, [0.1, 0.2, 0.3, 1.0], &sh);
+        b.push([2.0, 0.0, 0.0], ROUND, [0.1, 0.2, 0.3, 1.0]);
         a.append(b);
         a.set_antialiased();
         assert_eq!(a.len(), 3);
         assert!(a.sh.iter().all(|c| c.len() == 3));
-        assert_eq!(a.t2.iter().map(|t| t[3]).collect::<Vec<_>>(), [1.0, 3.0, 1.0]);
+        assert_eq!(a.t2.iter().map(|t| flags(t[3])).collect::<Vec<_>>(), [1, 3, 1]);
+        // The flags leave the colours alone.
+        assert_eq!(a.colour(0), [1.0; 3]);
+        assert!([1, 2].iter().all(|&i| close(a.colour(i), [0.1, 0.2, 0.3], 0.5 / 1024.0)), "{:?}", a.colour(1));
         assert_eq!([a.sh[0][0], a.sh[0][1], a.sh[0][2]], [[0.0; 4], sh[0], [0.0; 4]]);
         // Point Info reads the antialiased bit alone.
         let mut c = Vec::new();
         let mut t = SplatTexels::default();
-        t.push_sh([0.0; 3], ROUND, [255; 4], &sh);
+        t.push_sh([0.0; 3], ROUND, [1.0; 4], &sh);
         t.set_antialiased();
         ray_candidates(&t, Vec3::new(0.0, 0.0, 10.0), DOWN, 1.0, ClipBox::OPEN, None, &mut c);
         let mut c2 = Vec::new();

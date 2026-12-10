@@ -803,7 +803,8 @@ impl<'a> Gltf<'a> {
                 (None, Some(c)) => [c[0], c[1], c[2]],
                 _ => [0.8; 3],
             };
-            let rgb = rgb.map(|v| if linear { linear_to_srgb(v) } else { v.clamp(0.0, 1.0) });
+            // Clamped at 0 only, as trainers do (splats.rs, `SplatRow`).
+            let rgb = rgb.map(|v| if linear { linear_to_srgb(v) } else { v.max(0.0) });
             let s = Vec3::from(scale.get::<3>(i, [0.0; 3]));
             let s = if log_scale { s.exp() } else { s };
             let q = rot.get::<4>(i, [0.0, 0.0, 0.0, 1.0]);
@@ -815,12 +816,7 @@ impl<'a> Gltf<'a> {
             rows.push((
                 pos.get::<3>(i, [0.0; 3]),
                 splats::covariance(s, Quat::from_xyzw(q[0], q[1], q[2], q[3])),
-                [
-                    (rgb[0] * 255.0 + 0.5) as u8,
-                    (rgb[1] * 255.0 + 0.5) as u8,
-                    (rgb[2] * 255.0 + 0.5) as u8,
-                    (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                ],
+                [rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0)],
             ));
         }
         Ok(Some(out))
@@ -1327,13 +1323,15 @@ mod tests {
             "bufferViews":[{"buffer":0,"byteLength":92}],"buffers":[{"byteLength":92}]}"#;
         let m = decode_content(&glb(json, &bin), Path::new("."), &DMat4::IDENTITY, [0.0; 3]).unwrap();
         let s = &m.splats[0];
-        assert!(s.has_sh() && s.t2[0][3] == 2.0);
+        assert!(s.has_sh() && s.t2[0][3] as u32 & 3 == 2);
+        // The DC colour without the band, clamped at 0 only.
+        assert!(s.colour(0).iter().zip([0.5 + 0.282_094_8 * 0.1, 0.5 - 0.282_094_8 * 0.2, 0.5 + 0.282_094_8 * 0.3]).all(|(a, b)| (a - b).abs() < 0.5 / 1024.0));
         let sh = [s.sh[0][0], s.sh[1][0], s.sh[2][0]];
         let (c0, c1) = (0.282_094_8f32, 0.488_602_5f32);
         let dc = [0.1f32, -0.2, 0.3];
         for d in [[0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, -1.0, 0.0], [0.48, 0.6, -0.64]] {
             let d = Vec3::from(d);
-            let want = [0, 1, 2].map(|c| (0.5 + c0 * dc[c] - c1 * d.y * band[0][c] + c1 * d.z * band[1][c] - c1 * d.x * band[2][c]).clamp(0.0, 1.0));
+            let want = [0, 1, 2].map(|c| (0.5 + c0 * dc[c] - c1 * d.y * band[0][c] + c1 * d.z * band[1][c] - c1 * d.x * band[2][c]).max(0.0));
             // y-up (x, y, z) is z-up (x, −z, y).
             let got = splats::sh1_colour(&sh, Vec3::new(d.x, -d.z, d.y));
             assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5), "{d}: {got:?} {want:?}");
