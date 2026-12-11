@@ -477,14 +477,13 @@ pub fn draw_handles(
 /// The editing controls, called from the same place as the digitising panel
 /// in all three per-mode blocks.
 pub fn controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     ed: &Editor,
     files: &[PolylineFile],
     selected: Option<PolyRef>,
     editing: bool,
     snap_mode: SnapMode,
 ) -> Option<Request> {
-    use egui_macroquad::egui;
     let mut request = None;
 
     ui.separator();

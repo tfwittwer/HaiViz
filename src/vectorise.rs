@@ -735,7 +735,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Shaped like `ground_tool_controls`: one function, three call sites, no
 /// triplication.
 pub fn controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     dig: &mut Digitise,
     files: &[PolylineFile],
     drawing: bool,
@@ -744,7 +744,6 @@ pub fn controls(
     // leaves it out.
     offer_edge_following: bool,
 ) -> Option<Request> {
-    use egui_macroquad::egui;
     let mut request = None;
 
     ui.separator();
@@ -860,14 +859,14 @@ pub fn controls(
                         } else {
                             "vertical".to_string()
                         };
-                        ui.label(format!("→ Z {z:.3} m, {d:.3} m away, ΔZ {dz:+.3} m, {slope}"));
+                        ui.label(format!("➡ Z {z:.3} m, {d:.3} m away, ΔZ {dz:+.3} m, {slope}"));
                     } else {
-                        ui.label(format!("→ Z {z:.3} m"));
+                        ui.label(format!("➡ Z {z:.3} m"));
                     }
                 }
                 _ => {
                     ui.colored_label(
-                        egui::Color32::from_rgb(255, 140, 60),
+                        crate::theme::ORANGE,
                         hit.note.clone().unwrap_or_else(|| "Cannot snap here.".to_string()),
                     );
                 }

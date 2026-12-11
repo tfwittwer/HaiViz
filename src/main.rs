@@ -34,6 +34,10 @@ const CORRIDOR_POINT_LIMIT: i64 = 60_000_000;
 const SNAP_NEIGHBOURHOOD_M: f64 = 20.0;
 
 mod raw_miniquad;
+mod egui_mq;
+// Copied whole from hs-gui; HaiViz does not use every colour or helper in it.
+#[allow(dead_code)]
+mod theme;
 mod extra_bytes;
 mod spatial;
 mod polylines;
@@ -745,7 +749,7 @@ fn cloud_pick_stands(cloud: Vec3, layer_t: f64, view_proj: &glam::Mat4, mx: f32,
 }
 
 /// Point Info for a mesh or splat layer.
-fn layer_point_ui(ui: &mut egui_macroquad::egui::Ui, p: &LayerPoint) {
+fn layer_point_ui(ui: &mut egui::Ui, p: &LayerPoint) {
     let title = ui.label(format!("Point Info: {} ({})", p.layer, p.what));
     if p.what == "splats" {
         title.on_hover_text("Where the splats along the line of sight reach half opacity together");
@@ -1453,7 +1457,7 @@ fn draw_vector_overlays_2d(
 /// ones already there. Shared by the three per-mode blocks.
 #[allow(clippy::too_many_arguments)]
 fn vector_tools_section(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     digitise: &mut vectorise::Digitise,
     editor: &vector_edit::Editor,
     poly_files: &[polylines::PolylineFile],
@@ -1535,13 +1539,12 @@ fn draw_section_corridor(
 /// is what `color_for_point` compares against, but they are shown as absolute
 /// elevations so they read the same as Point Info and the height filter.
 fn height_color_controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     color_mode: ColorMode,
     h_min: &mut f32,
     h_max: &mut f32,
     z_offset: f64,
 ) -> bool {
-    use egui_macroquad::egui;
     if color_mode != ColorMode::Height {
         return false;
     }
@@ -1652,14 +1655,13 @@ fn draw_3d_overlays(
 /// while `z_lo`/`z_hi` stay in viewer space, which is what the shader and the
 /// section extraction work in.
 fn z_clip_controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     enabled: &mut bool,
     z_lo: &mut f32,
     z_hi: &mut f32,
     z_offset: f64,
     height_range: f32,
 ) -> bool {
-    use egui_macroquad::egui;
     let mut changed = false;
     ui.horizontal(|ui| {
         changed |= ui.checkbox(enabled, "Height filter").changed();
@@ -1715,8 +1717,7 @@ const SECTION_DEPTH_MAX: f32 = 500.0;
 /// getting near quickly at any scale; the number drags by a fifth of a percent
 /// per pixel (a millimetre at half a metre), for the last bit, or is typed.
 /// Returns true if it changed.
-fn section_depth_control(ui: &mut egui_macroquad::egui::Ui, depth: &mut f32) -> bool {
-    use egui_macroquad::egui;
+fn section_depth_control(ui: &mut egui::Ui, depth: &mut f32) -> bool {
     let before = *depth;
     let mut v = *depth as f64;
     let fine = (v * 0.002).max(0.0005);
@@ -1762,14 +1763,13 @@ struct ClipBoxUi {
 /// `draw` is the draw tool's state, `None` where there is no 3D view to draw
 /// in.
 fn clip_box_controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     plan: &mut PlanBox,
     data_offset: [f64; 3],
     view_box: PlanBox,
     corridor: Option<PlanBox>,
     draw: Option<BoxDraw>,
 ) -> ClipBoxUi {
-    use egui_macroquad::egui;
     let before = *plan;
     let mut out = ClipBoxUi::default();
     ui.horizontal(|ui| {
@@ -1942,10 +1942,10 @@ fn apply_height_color(
 
 /// The colour-mode picker. Extra bytes is offered only while a loaded file has
 /// numeric extra-bytes fields (or is already selected, so the box can show it).
-fn color_mode_picker(ui: &mut egui_macroquad::egui::Ui, mode: &mut ColorMode, have_extra: bool) {
+fn color_mode_picker(ui: &mut egui::Ui, mode: &mut ColorMode, have_extra: bool) {
     ui.horizontal(|ui| {
         ui.label("Color:");
-        egui_macroquad::egui::ComboBox::from_id_salt("color_mode")
+        egui::ComboBox::from_id_salt("color_mode")
             .selected_text(mode.label())
             .show_ui(ui, |ui| {
                 for m in ColorMode::ALL {
@@ -1965,13 +1965,12 @@ fn color_mode_picker(ui: &mut egui_macroquad::egui::Ui, mode: &mut ColorMode, ha
 /// Range and ramp edits are made to `sel` in place; `sync_extra_color` notices
 /// them by comparison.
 fn extra_color_controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     color_mode: ColorMode,
     fields: &[extra_bytes::FieldSummary],
     sel: &mut Option<ExtraColor>,
     pick: &mut Option<String>,
 ) {
-    use egui_macroquad::egui;
     if color_mode != ColorMode::Extra {
         return;
     }
@@ -2137,7 +2136,7 @@ fn sync_extra_color(
 /// out without retyping it. `clip` is what lands on the clipboard, which is
 /// not always what is displayed — the coordinates are copied tab separated
 /// for pasting into a spreadsheet.
-fn copyable_line(ui: &mut egui_macroquad::egui::Ui, text: String, clip: String, hint: &str) {
+fn copyable_line(ui: &mut egui::Ui, text: String, clip: String, hint: &str) {
     ui.horizontal(|ui| {
         ui.label(text);
         if ui.small_button("Copy").on_hover_text(hint).clicked() {
@@ -2169,7 +2168,7 @@ fn set_clipboard(text: String) {
 /// Point Info block, shared by every viewer mode. `title` lets the tile
 /// browser name the file the point came from.
 fn point_info_ui(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     title: &str,
     p: &LasPoint,
     class_defs: &Option<ClassDefs>,
@@ -2314,6 +2313,69 @@ fn pick_section_point(
     best
 }
 
+/// The docked panel that holds every mode's controls, with the dark/light
+/// switch in its top row (hs-gui has it at its top bar's right end; HaiViz has
+/// no top bar). Starts the theme's frame, and saves the mode when it switches.
+fn side_panel(root: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let ctx = root.ctx().clone();
+    theme::begin_frame(&ctx);
+    let mode = ctx.theme();
+    egui::Panel::left("haiviz_panel")
+        .resizable(true)
+        .default_size(340.0)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), theme::mode_switch);
+            });
+            add(ui);
+        });
+    if ctx.theme() != mode {
+        save_theme(ctx.theme());
+    }
+}
+
+/// Where the dark/light choice is kept between runs: a file holding `dark` or
+/// `light`. hs-gui's is saved with eframe's persistence, which HaiViz has not.
+fn theme_file() -> Option<PathBuf> {
+    let home = || env::var_os("HOME").map(PathBuf::from);
+    let dir = if cfg!(target_os = "windows") {
+        env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Application Support"))
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".config")))
+    };
+    Some(dir?.join("haiviz").join("theme"))
+}
+
+/// The mode the user left HaiViz in, if they ever switched; [`theme::install`]
+/// has set dark before this.
+fn load_theme(ctx: &egui::Context) {
+    let Some(text) = theme_file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+        return;
+    };
+    match text.trim() {
+        "light" => ctx.set_theme(egui::Theme::Light),
+        "dark" => ctx.set_theme(egui::Theme::Dark),
+        _ => {}
+    }
+}
+
+fn save_theme(mode: egui::Theme) {
+    let Some(file) = theme_file() else { return };
+    let word = if mode == egui::Theme::Light { "light" } else { "dark" };
+    let saved = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&file, word));
+    if let Err(e) = saved {
+        error!("Could not save the {word} mode to {}: {e}", file.display());
+    }
+}
+
 /// One collapsible section of the docked panel.
 ///
 /// haiviz used to scatter five floating windows across the viewport; they
@@ -2322,10 +2384,10 @@ fn pick_section_point(
 /// place and leaves the view unobstructed — and docking **left** specifically,
 /// because the view cube lives in the top-right corner.
 fn panel_section<R>(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     title: &str,
     default_open: bool,
-    add: impl FnOnce(&mut egui_macroquad::egui::Ui) -> R,
+    add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
     panel_section_forced(ui, title, default_open, None, add)
 }
@@ -2336,13 +2398,13 @@ fn panel_section<R>(
 /// afterwards. That is what lets a button elsewhere in the panel reveal a
 /// section without taking ownership of it.
 fn panel_section_forced<R>(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     title: &str,
     default_open: bool,
     force_open: Option<bool>,
-    add: impl FnOnce(&mut egui_macroquad::egui::Ui) -> R,
+    add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
-    egui_macroquad::egui::CollapsingHeader::new(title)
+    egui::CollapsingHeader::new(title)
         .default_open(default_open)
         .open(force_open)
         .show(ui, add)
@@ -2351,7 +2413,7 @@ fn panel_section_forced<R>(
 
 #[allow(clippy::too_many_arguments)]
 fn polylines_section(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     poly_files: &mut Vec<polylines::PolylineFile>,
     selected_poly: &mut Option<polylines::PolyRef>,
     poly_load_error: &mut Option<String>,
@@ -2382,7 +2444,7 @@ fn polylines_section(
                 
             }
             if let Some(ref err) = *poly_load_error {
-                ui.colored_label(egui_macroquad::egui::Color32::RED, err);
+                ui.colored_label(theme::RED, err);
             }
             ui.separator();
             // `(file, Some(new path))` is Save As; `(file, None)` is Save.
@@ -2404,7 +2466,7 @@ fn polylines_section(
                         // Save writes back in the format the file came from;
                         // Save As is where the format can change, and where
                         // the cost of changing it is stated first.
-                        if ui.add_enabled(pf.dirty, egui_macroquad::egui::Button::new("Save"))
+                        if ui.add_enabled(pf.dirty, egui::Button::new("Save"))
                             .clicked() {
                             save_request = Some((fi, None));
                         }
@@ -2426,10 +2488,10 @@ fn polylines_section(
                             // detect; editable because a layer haiviz created
                             // has no way to know what the cloud is in.
                             ui.label("EPSG:");
-                            ui.add(egui_macroquad::egui::DragValue::new(&mut layer.srs_id)
+                            ui.add(egui::DragValue::new(&mut layer.srs_id)
                                 .range(0..=1_000_000))
                                 .on_hover_text("Coordinate reference system written to GeoPackage");
-                            ui.add(egui_macroquad::egui::DragValue::new(&mut layer.width_px)
+                            ui.add(egui::DragValue::new(&mut layer.width_px)
                                 .speed(0.2).range(0.5..=12.0).max_decimals(1).suffix(" px"))
                                 .on_hover_text("Drawn width in the 3D view");
                         });
@@ -2445,7 +2507,7 @@ fn polylines_section(
                                     if ui.color_edit_button_srgba(&mut ec).changed() {
                                         pl.color = egui_to_mq(ec);
                                     }
-                                    ui.add(egui_macroquad::egui::Slider::new(&mut pl.radius, 0.001..=0.05).text("r (m)").logarithmic(true));
+                                    ui.add(egui::Slider::new(&mut pl.radius, 0.001..=0.05).text("r (m)").logarithmic(true));
                                 });
                             }
                         });
@@ -2462,7 +2524,7 @@ fn polylines_section(
             if let Some((fi, path, losses)) = pending_salome.clone() {
                 ui.separator();
                 ui.colored_label(
-                    egui_macroquad::egui::Color32::from_rgb(255, 180, 60),
+                    theme::YELLOW,
                     "Saving as Salome ASCII would lose:",
                 );
                 for l in &losses { ui.label(format!("  • {l}")); }
@@ -2544,13 +2606,12 @@ fn save_polylines(
 /// Ground control point overlay: load text tables, review/override the detected
 /// column mapping, and control how the markers are drawn in both views.
 fn gcp_section(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     gcp_files: &mut Vec<gcp::GcpFile>,
     selected_gcp: &mut Option<(usize, usize)>,
     gcp_load_error: &mut Option<String>,
     background: Color,
 ) {
-    use egui_macroquad::egui;
     panel_section(ui, "Ground Control Points", false, |ui| {
             let luma = background.r * 0.299 + background.g * 0.587 + background.b * 0.114;
             let default_color = if luma > 0.5 {
@@ -2570,7 +2631,7 @@ fn gcp_section(
                 }
             }
             if let Some(ref err) = *gcp_load_error {
-                ui.colored_label(egui::Color32::RED, err);
+                ui.colored_label(theme::RED, err);
             }
             ui.separator();
 
@@ -2711,14 +2772,13 @@ fn class_file_dialog(current: Option<&Path>) -> rfd::FileDialog {
 /// in which case **Save** writes `classes.txt` in the launch directory, as it
 /// always has.
 fn classes_section(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     class_defs: &mut Option<ClassDefs>,
     class_vis: &mut ClassVis,
     max_class: u8,
     class_file: &mut Option<PathBuf>,
     save_status: &mut Option<String>,
 ) -> bool {
-    use egui_macroquad::egui;
     let mut colors_changed = false;
     panel_section(ui, "Classes", false, |ui| {
             // Acted on after the buttons, outside the borrow of the definitions.
@@ -2786,7 +2846,7 @@ fn classes_section(
                 let hidden = ids.iter().filter(|&&id| !class_vis.contains(id)).count();
                 if hidden > 0 {
                     ui.colored_label(
-                        egui::Color32::from_rgb(255, 180, 60),
+                        theme::YELLOW,
                         format!("{hidden} class{} hidden. Hidden classes cannot be picked, \
                                  measured, sectioned, lassoed or fitted to either.",
                                 if hidden == 1 { "" } else { "es" }),
@@ -2861,7 +2921,7 @@ fn classes_section(
 /// Combo box over the classification ids present in the data, plus the LAS
 /// standard ids, with a numeric fallback for anything outside that range.
 fn class_picker(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     id: &str,
     value: &mut u8,
     max_class: u8,
@@ -2874,7 +2934,7 @@ fn class_picker(
         }
         format!("{c} — {}", default_class_label(c))
     };
-    egui_macroquad::egui::ComboBox::from_id_salt(id)
+    egui::ComboBox::from_id_salt(id)
         .selected_text(label_for(*value))
         .width(170.0)
         .show_ui(ui, |ui| {
@@ -2882,7 +2942,7 @@ fn class_picker(
                 ui.selectable_value(value, c, label_for(c));
             }
         });
-    ui.add(egui_macroquad::egui::DragValue::new(value).range(0..=255));
+    ui.add(egui::DragValue::new(value).range(0..=255));
 }
 
 /// The seq for a new classification op: past every op in every loaded file.
@@ -2946,7 +3006,7 @@ fn undo_last_class_op(
 /// Returns the flavour of lasso the operator asked to start, if any.
 #[allow(clippy::too_many_arguments)]
 fn ground_tool_controls(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     app_mode: &mut AppMode,
     lasso_len: usize,
     kind: LassoKind,
@@ -2964,7 +3024,6 @@ fn ground_tool_controls(
     apply: &mut bool,
     cancel: &mut bool,
 ) -> Option<LassoKind> {
-    use egui_macroquad::egui;
     let drawing = *app_mode == AppMode::GroundLasso;
     let mut start = None;
     ui.separator();
@@ -2974,14 +3033,14 @@ fn ground_tool_controls(
     // otherwise the first report is "why did my lasso catch nothing?".
     if hidden_classes > 0 {
         ui.colored_label(
-            egui::Color32::from_rgb(255, 180, 60),
+            theme::YELLOW,
             format!("{hidden_classes} class{} hidden — the lasso ignores {}.",
                     if hidden_classes == 1 { "" } else { "es" },
                     if hidden_classes == 1 { "it" } else { "them" }),
         );
     }
     if clip_box_on {
-        ui.colored_label(egui::Color32::from_rgb(255, 180, 60), "Clip box on — the lasso reaches only inside it.");
+        ui.colored_label(theme::YELLOW, "Clip box on — the lasso reaches only inside it.");
     }
     ui.horizontal(|ui| {
         ui.label("To:");
@@ -3053,7 +3112,7 @@ fn ground_tool_controls(
 /// Returns the index into `sources` the user asked to export, if any.
 #[allow(clippy::too_many_arguments)]
 fn export_section(
-    ui: &mut egui_macroquad::egui::Ui,
+    ui: &mut egui::Ui,
     open: &mut bool,
     filter: &mut crate::classify::ExportFilter,
     job: &mut Option<crate::export::ExportJob>,
@@ -3074,7 +3133,7 @@ fn export_section(
             ui.separator();
 
             ui.label("Omit classes (noise filtering):");
-            egui_macroquad::egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical()
                 .max_height(180.0)
                 .show(ui, |ui| {
                     for c in 0..=max_class.max(18) {
@@ -3103,7 +3162,7 @@ fn export_section(
             if let Some(j) = job.as_ref()
                 && j.finished.is_none() {
                     ui.label(format!("Exporting {}…", j.label));
-                    ui.add(egui_macroquad::egui::ProgressBar::new(j.fraction()).show_percentage());
+                    ui.add(egui::ProgressBar::new(j.fraction()).show_percentage());
                     ui.label(format!("{} written, {} dropped", j.written, j.dropped));
                     return;
             }
@@ -3184,24 +3243,24 @@ fn apply_class_defs(
     }
 }
 
-fn mq_to_egui(c: Color) -> egui_macroquad::egui::Color32 {
-    egui_macroquad::egui::Color32::from_rgba_unmultiplied(
+fn mq_to_egui(c: Color) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
         (c.r * 255.0) as u8, (c.g * 255.0) as u8,
         (c.b * 255.0) as u8, (c.a * 255.0) as u8,
     )
 }
 
-fn egui_to_mq(c: egui_macroquad::egui::Color32) -> Color {
+fn egui_to_mq(c: egui::Color32) -> Color {
     Color::new(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0)
 }
 
-fn rgb_arr_to_egui(c: [f32; 3]) -> egui_macroquad::egui::Color32 {
-    egui_macroquad::egui::Color32::from_rgb(
+fn rgb_arr_to_egui(c: [f32; 3]) -> egui::Color32 {
+    egui::Color32::from_rgb(
         (c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8,
     )
 }
 
-fn egui_to_rgb_arr(c: egui_macroquad::egui::Color32) -> [f32; 3] {
+fn egui_to_rgb_arr(c: egui::Color32) -> [f32; 3] {
     [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]
 }
 
@@ -3647,11 +3706,12 @@ async fn main() {
     #[cfg(target_os = "windows")]
     let mut last_dropped_count: usize = 0;
 
-    // egui-macroquad divides every wheel delta by 90 before handing it to egui
-    // as lines, and miniquad's X11 backend reports one per notch — so at egui's
-    // default speed a notch scrolls the panel less than a point. Undo the
-    // division to get egui's native 40 points a notch.
-    egui_macroquad::cfg(|ctx| ctx.options_mut(|o| o.line_scroll_speed = 40.0 * 90.0));
+
+    // hs-gui's look (theme.rs), in the mode the user left HaiViz in
+    egui_mq::cfg(|ctx| {
+        theme::install(ctx);
+        load_theme(ctx);
+    });
 
     loop {
         //println!("{} {}",yaw,pitch);
@@ -4323,12 +4383,10 @@ async fn main() {
                 || copc_stages.iter().any(|cs| cs.edits.dirty);
             let export_sources = export_source_list(&stages, &copc_stages);
             let extra_fields_ui = loaded_extra_fields(&stages, &copc_stages, &tile_mgr);
-            egui_macroquad::ui(|egui_ctx| {
-                egui_macroquad::egui::SidePanel::left("haiviz_panel")
-                    .resizable(true)
-                    .default_width(340.0)
-                    .show(egui_ctx, |ui| {
-                    egui_macroquad::egui::ScrollArea::vertical().show(ui, |ui| {
+            egui_mq::ui(|root| {
+                let egui_ctx = &root.ctx().clone();
+                side_panel(root, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                 panel_section(ui, "Controls", true, |ui| {
                         if ui.button("Back to 3D").clicked() {
                             app_mode = AppMode::View3D;
@@ -4424,7 +4482,7 @@ async fn main() {
                             ui.label("Classify:");
                             if clip.has_plan() {
                                 ui.colored_label(
-                                    egui_macroquad::egui::Color32::from_rgb(255, 180, 60),
+                                    theme::YELLOW,
                                     "Clip box on — the lasso reaches only inside it.",
                                 );
                             }
@@ -4445,11 +4503,11 @@ async fn main() {
                                 ui.label(format!("Click to add points ({} so far)", lasso.len()));
                                 ui.horizontal(|ui| {
                                     if ui.add_enabled(lasso.len() >= 3,
-                                        egui_macroquad::egui::Button::new("Apply")).clicked() {
+                                        egui::Button::new("Apply")).clicked() {
                                         do_apply_lasso = true;
                                     }
                                     if ui.add_enabled(!lasso.is_empty(),
-                                        egui_macroquad::egui::Button::new("Undo point")).clicked() {
+                                        egui::Button::new("Undo point")).clicked() {
                                         lasso.pop();
                                     }
                                     if ui.button("Cancel").clicked() {
@@ -4466,11 +4524,11 @@ async fn main() {
                             }
                             ui.horizontal(|ui| {
                                 if ui.add_enabled(edits_count > 0,
-                                    egui_macroquad::egui::Button::new("Undo last op")).clicked() {
+                                    egui::Button::new("Undo last op")).clicked() {
                                     do_undo_op = true;
                                 }
                                 if ui.add_enabled(edits_dirty,
-                                    egui_macroquad::egui::Button::new("Save edits")).clicked() {
+                                    egui::Button::new("Save edits")).clicked() {
                                     do_save_edits = true;
                                 }
                             });
@@ -4507,16 +4565,18 @@ async fn main() {
                 gcp_section(ui, &mut gcp_files, &mut selected_gcp, &mut gcp_load_error, background);
                     });
                 });
-                // Read after the panel is laid out, not before.
-                // `is_pointer_over_area` treats a SidePanel as background and falls
-                // back to egui's unused_rect, which still covers the whole screen
-                // until a panel has shrunk it — so asking first says the pointer is
-                // over the viewport even when it is on a button, and the click both
-                // presses the button and drops a vertex.
-                egui_wants_sec_pointer = egui_ctx.is_pointer_over_area() || egui_ctx.wants_pointer_input();
-                egui_wants_sec_keyboard = egui_ctx.wants_keyboard_input();
+                // Read after the panel is laid out, not before. On egui 0.31,
+                // `is_pointer_over_area` treated a SidePanel as background and fell
+                // back to egui's unused_rect, which covered the whole screen until a
+                // panel had shrunk it, so asking first said the pointer was over the
+                // viewport even on a button, and the click both pressed the button
+                // and dropped a vertex. egui 0.38's `is_pointer_over_egui` judges the
+                // panel against the root Ui's remaining rect (the last pass's while
+                // this one runs), but `panel_px` needs the panel laid out anyway.
+                egui_wants_sec_pointer = egui_ctx.is_pointer_over_egui() || egui_ctx.egui_wants_pointer_input();
+                egui_wants_sec_keyboard = egui_ctx.egui_wants_keyboard_input();
                 // What the panel actually took, so the view renders beside it.
-                panel_px = egui_ctx.available_rect().min.x * egui_ctx.pixels_per_point();
+                panel_px = root.available_rect_before_wrap().min.x * egui_ctx.pixels_per_point();
             });
 
             // A narrowed band should drive the height ramp too: colouring
@@ -4538,7 +4598,7 @@ async fn main() {
                     height_color_changed = true;
                 }
             }
-            egui_macroquad::draw();
+            egui_mq::draw();
             // The section view never reaches the 3D path that records this, and
             // its wheel handling reads it before the panel is laid out.
             egui_wants_pointer_prev = egui_wants_sec_pointer;
@@ -4816,7 +4876,7 @@ async fn main() {
                     classify_status = Some(match (save_err, touched) {
                         (Some(e), _) => format!("{changed} points reclassified — SAVE FAILED: {e}"),
                         (None, 0) => "Lasso did not overlap any loaded file".to_string(),
-                        (None, _) => format!("{changed} points → class {classify_target}"),
+                        (None, _) => format!("{changed} points ➡ class {classify_target}"),
                     });
                     lasso.clear();
                     app_mode = AppMode::SectionView;
@@ -5709,12 +5769,10 @@ async fn main() {
             let mut export_request: Option<usize> = None;
             let export_sources = export_source_list(&stages, &copc_stages);
             let extra_fields_ui = loaded_extra_fields(&stages, &copc_stages, &tile_mgr);
-            egui_macroquad::ui(|egui_ctx| {
-                egui_macroquad::egui::SidePanel::left("haiviz_panel")
-                    .resizable(true)
-                    .default_width(340.0)
-                    .show(egui_ctx, |ui| {
-                    egui_macroquad::egui::ScrollArea::vertical().show(ui, |ui| {
+            egui_mq::ui(|root| {
+                let egui_ctx = &root.ctx().clone();
+                side_panel(root, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                 panel_section(ui, "Controls", true, |ui| {
                         let section_label = match app_mode {
                             AppMode::View3D | AppMode::PointPick | AppMode::MeasureFirst
@@ -5804,7 +5862,7 @@ async fn main() {
                             if ui.button(edl_label).clicked() { edl_enabled = !edl_enabled; }
                             if edl_enabled {
                                 ui.label("Strength:");
-                                ui.add(egui_macroquad::egui::Slider::new(&mut edl_strength, 1.0..=30.0).step_by(1.0));
+                                ui.add(egui::Slider::new(&mut edl_strength, 1.0..=30.0).step_by(1.0));
                             }
                         });
                         if color_mode == ColorMode::Rgb {
@@ -5929,16 +5987,18 @@ async fn main() {
                 gcp_section(ui, &mut gcp_files, &mut selected_gcp, &mut gcp_load_error, background);
                     });
                 });
-                // Read after the panel is laid out, not before.
-                // `is_pointer_over_area` treats a SidePanel as background and falls
-                // back to egui's unused_rect, which still covers the whole screen
-                // until a panel has shrunk it — so asking first says the pointer is
-                // over the viewport even when it is on a button, and the click both
-                // presses the button and drops a vertex.
-                egui_wants_pointer = egui_ctx.is_pointer_over_area() || egui_ctx.wants_pointer_input();
-                egui_wants_keyboard = egui_ctx.wants_keyboard_input();
+                // Read after the panel is laid out, not before. On egui 0.31,
+                // `is_pointer_over_area` treated a SidePanel as background and fell
+                // back to egui's unused_rect, which covered the whole screen until a
+                // panel had shrunk it, so asking first said the pointer was over the
+                // viewport even on a button, and the click both pressed the button
+                // and dropped a vertex. egui 0.38's `is_pointer_over_egui` judges the
+                // panel against the root Ui's remaining rect (the last pass's while
+                // this one runs), but `panel_px` needs the panel laid out anyway.
+                egui_wants_pointer = egui_ctx.is_pointer_over_egui() || egui_ctx.egui_wants_pointer_input();
+                egui_wants_keyboard = egui_ctx.egui_wants_keyboard_input();
                 // What the panel actually took, so the view renders beside it.
-                panel_px = egui_ctx.available_rect().min.x * egui_ctx.pixels_per_point();
+                panel_px = root.available_rect_before_wrap().min.x * egui_ctx.pixels_per_point();
             });
 
             // A narrowed band should drive the height ramp too: colouring
@@ -5979,7 +6039,7 @@ async fn main() {
                 &poly_files, selected_poly, &digitise, &editor, app_mode,
                 &view_proj, view_rect, mx, my, ui_has_pointer,
             );
-            egui_macroquad::draw();
+            egui_mq::draw();
             egui_wants_pointer_prev = egui_wants_pointer;
             egui_wants_keyboard_prev = egui_wants_keyboard;
 
@@ -6226,12 +6286,10 @@ async fn main() {
             let mut export_request: Option<usize> = None;
             let export_sources = export_source_list(&stages, &copc_stages);
             let extra_fields_ui = loaded_extra_fields(&stages, &copc_stages, &tile_mgr);
-            egui_macroquad::ui(|egui_ctx| {
-                egui_macroquad::egui::SidePanel::left("haiviz_panel")
-                    .resizable(true)
-                    .default_width(340.0)
-                    .show(egui_ctx, |ui| {
-                    egui_macroquad::egui::ScrollArea::vertical().show(ui, |ui| {
+            egui_mq::ui(|root| {
+                let egui_ctx = &root.ctx().clone();
+                side_panel(root, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                 panel_section(ui, "Controls", true, |ui| {
                         let section_label = match app_mode {
                             AppMode::View3D | AppMode::PointPick | AppMode::MeasureFirst
@@ -6314,7 +6372,7 @@ async fn main() {
                             if ui.button(edl_label).clicked() { edl_enabled = !edl_enabled; }
                             if edl_enabled {
                                 ui.label("Strength:");
-                                ui.add(egui_macroquad::egui::Slider::new(&mut edl_strength, 1.0..=30.0).step_by(1.0));
+                                ui.add(egui::Slider::new(&mut edl_strength, 1.0..=30.0).step_by(1.0));
                             }
                         });
                         if color_mode == ColorMode::Rgb {
@@ -6442,16 +6500,18 @@ async fn main() {
                 gcp_section(ui, &mut gcp_files, &mut selected_gcp, &mut gcp_load_error, background);
                     });
                 });
-                // Read after the panel is laid out, not before.
-                // `is_pointer_over_area` treats a SidePanel as background and falls
-                // back to egui's unused_rect, which still covers the whole screen
-                // until a panel has shrunk it — so asking first says the pointer is
-                // over the viewport even when it is on a button, and the click both
-                // presses the button and drops a vertex.
-                egui_wants_pointer = egui_ctx.is_pointer_over_area() || egui_ctx.wants_pointer_input();
-                egui_wants_keyboard = egui_ctx.wants_keyboard_input();
+                // Read after the panel is laid out, not before. On egui 0.31,
+                // `is_pointer_over_area` treated a SidePanel as background and fell
+                // back to egui's unused_rect, which covered the whole screen until a
+                // panel had shrunk it, so asking first said the pointer was over the
+                // viewport even on a button, and the click both pressed the button
+                // and dropped a vertex. egui 0.38's `is_pointer_over_egui` judges the
+                // panel against the root Ui's remaining rect (the last pass's while
+                // this one runs), but `panel_px` needs the panel laid out anyway.
+                egui_wants_pointer = egui_ctx.is_pointer_over_egui() || egui_ctx.egui_wants_pointer_input();
+                egui_wants_keyboard = egui_ctx.egui_wants_keyboard_input();
                 // What the panel actually took, so the view renders beside it.
-                panel_px = egui_ctx.available_rect().min.x * egui_ctx.pixels_per_point();
+                panel_px = root.available_rect_before_wrap().min.x * egui_ctx.pixels_per_point();
             });
 
             // A narrowed band should drive the height ramp too: colouring
@@ -6492,7 +6552,7 @@ async fn main() {
                 &poly_files, selected_poly, &digitise, &editor, app_mode,
                 &view_proj, view_rect, mx, my, ui_has_pointer,
             );
-            egui_macroquad::draw();
+            egui_mq::draw();
             egui_wants_pointer_prev = egui_wants_pointer;
             egui_wants_keyboard_prev = egui_wants_keyboard;
 
@@ -6791,12 +6851,10 @@ async fn main() {
             let mut export_request: Option<usize> = None;
             let export_sources = export_source_list(&stages, &copc_stages);
             let extra_fields_ui = loaded_extra_fields(&stages, &copc_stages, &tile_mgr);
-            egui_macroquad::ui(|egui_ctx| {
-                egui_macroquad::egui::SidePanel::left("haiviz_panel")
-                    .resizable(true)
-                    .default_width(340.0)
-                    .show(egui_ctx, |ui| {
-                    egui_macroquad::egui::ScrollArea::vertical().show(ui, |ui| {
+            egui_mq::ui(|root| {
+                let egui_ctx = &root.ctx().clone();
+                side_panel(root, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                 panel_section(ui, "Controls", true, |ui| {
                         // Cross Section button
                         let section_label = match app_mode {
@@ -6892,7 +6950,7 @@ async fn main() {
                             if ui.button(edl_label).clicked() { edl_enabled = !edl_enabled; }
                             if edl_enabled {
                                 ui.label("Strength:");
-                                ui.add(egui_macroquad::egui::Slider::new(&mut edl_strength, 1.0..=30.0).step_by(1.0));
+                                ui.add(egui::Slider::new(&mut edl_strength, 1.0..=30.0).step_by(1.0));
                             }
                         });
                         ui.label(format!(
@@ -6999,16 +7057,18 @@ async fn main() {
                 gcp_section(ui, &mut gcp_files, &mut selected_gcp, &mut gcp_load_error, background);
                     });
                 });
-                // Read after the panel is laid out, not before.
-                // `is_pointer_over_area` treats a SidePanel as background and falls
-                // back to egui's unused_rect, which still covers the whole screen
-                // until a panel has shrunk it — so asking first says the pointer is
-                // over the viewport even when it is on a button, and the click both
-                // presses the button and drops a vertex.
-                egui_wants_pointer = egui_ctx.is_pointer_over_area() || egui_ctx.wants_pointer_input();
-                egui_wants_keyboard = egui_ctx.wants_keyboard_input();
+                // Read after the panel is laid out, not before. On egui 0.31,
+                // `is_pointer_over_area` treated a SidePanel as background and fell
+                // back to egui's unused_rect, which covered the whole screen until a
+                // panel had shrunk it, so asking first said the pointer was over the
+                // viewport even on a button, and the click both pressed the button
+                // and dropped a vertex. egui 0.38's `is_pointer_over_egui` judges the
+                // panel against the root Ui's remaining rect (the last pass's while
+                // this one runs), but `panel_px` needs the panel laid out anyway.
+                egui_wants_pointer = egui_ctx.is_pointer_over_egui() || egui_ctx.egui_wants_pointer_input();
+                egui_wants_keyboard = egui_ctx.egui_wants_keyboard_input();
                 // What the panel actually took, so the view renders beside it.
-                panel_px = egui_ctx.available_rect().min.x * egui_ctx.pixels_per_point();
+                panel_px = root.available_rect_before_wrap().min.x * egui_ctx.pixels_per_point();
             });
 
             // A narrowed band should drive the height ramp too: colouring
@@ -7049,7 +7109,7 @@ async fn main() {
                 &poly_files, selected_poly, &digitise, &editor, app_mode,
                 &view_proj, view_rect, mx, my, ui_has_pointer,
             );
-            egui_macroquad::draw();
+            egui_mq::draw();
             egui_wants_pointer_prev = egui_wants_pointer;
             egui_wants_keyboard_prev = egui_wants_keyboard;
 
@@ -7220,12 +7280,10 @@ async fn main() {
         // ---- Empty state: no data loaded ----
         // Show a minimal Controls window so the user knows how to load files.
         if stages.is_empty() && copc_stages.is_empty() && tile_mgr.is_none() && layers.is_empty() {
-            egui_macroquad::ui(|egui_ctx| {
-                egui_macroquad::egui::SidePanel::left("haiviz_panel")
-                    .resizable(true)
-                    .default_width(340.0)
-                    .show(egui_ctx, |ui| {
-                    egui_macroquad::egui::ScrollArea::vertical().show(ui, |ui| {
+            egui_mq::ui(|root| {
+                let egui_ctx = &root.ctx().clone();
+                side_panel(root, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                 panel_section(ui, "Controls", true, |ui| {
                         ui.label("No point cloud loaded.");
                         if ui.button("Open file…").clicked()
@@ -7243,23 +7301,25 @@ async fn main() {
                         }
                         ui.label("…or drag a .laz / .copc.laz file, a 3D Tiles tileset.json or a Gaussian-splat .ply onto the window (Windows / X11).");
                         if let Some(e) = &layers.status {
-                            ui.colored_label(egui_macroquad::egui::Color32::LIGHT_RED, e);
+                            ui.colored_label(theme::RED, e);
                         }
                         // Nothing is loaded, so there is nothing to classify,
                         // digitise or export; the panel stays a single group.
                 });
                     });
                 });
-                // Read after the panel is laid out, not before.
-                // `is_pointer_over_area` treats a SidePanel as background and falls
-                // back to egui's unused_rect, which still covers the whole screen
-                // until a panel has shrunk it — so asking first says the pointer is
-                // over the viewport even when it is on a button, and the click both
-                // presses the button and drops a vertex.
+                // Read after the panel is laid out, not before. On egui 0.31,
+                // `is_pointer_over_area` treated a SidePanel as background and fell
+                // back to egui's unused_rect, which covered the whole screen until a
+                // panel had shrunk it, so asking first said the pointer was over the
+                // viewport even on a button, and the click both pressed the button
+                // and dropped a vertex. egui 0.38's `is_pointer_over_egui` judges the
+                // panel against the root Ui's remaining rect (the last pass's while
+                // this one runs), but `panel_px` needs the panel laid out anyway.
                 // What the panel actually took, so the view renders beside it.
-                panel_px = egui_ctx.available_rect().min.x * egui_ctx.pixels_per_point();
+                panel_px = root.available_rect_before_wrap().min.x * egui_ctx.pixels_per_point();
             });
-            egui_macroquad::draw();
+            egui_mq::draw();
         }
 
         // ---- Act on a digitising request ----
@@ -7551,10 +7611,10 @@ async fn main() {
                     (None, 0) => "The outline did not reach any loaded file".to_string(),
                     (None, _) => match &fit {
                         Some(fit) => format!(
-                            "{changed} points → class {classify_target}  (ground rms {:.2} m, slope {:.1}°)",
+                            "{changed} points ➡ class {classify_target}  (ground rms {:.2} m, slope {:.1}°)",
                             fit.rms, fit.slope_degrees(),
                         ),
-                        None => format!("{changed} points → class {classify_target}"),
+                        None => format!("{changed} points ➡ class {classify_target}"),
                     },
                 });
                 ground_lasso.clear();
@@ -7576,6 +7636,41 @@ async fn main() {
 mod tests {
     use super::*;
     use crate::classify::{ClassOp, ClassRegion};
+
+    /// egui 0.38 bundles its emoji fonts only with `monochrome_emoji_fonts`
+    /// (Cargo.toml), and this integration has no system-font fallback, so every
+    /// non-ASCII character in a string literal must be in the fonts egui draws
+    /// proportional text with. Scans every source file up to its test module;
+    /// "→" was not in them, already on egui 0.31.
+    #[test]
+    fn the_symbols_have_glyphs() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
+        let font = egui::FontId::proportional(13.0);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut symbols = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let lines = src.lines().take_while(|l| !l.starts_with("#[cfg(test)]"));
+            for (i, line) in lines.enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+                // odd pieces between quotes are inside a literal
+                for lit in line.split('"').skip(1).step_by(2) {
+                    for c in lit.chars().filter(|c| !c.is_ascii()) {
+                        symbols.entry(c).or_insert(format!("{}:{}", path.display(), i + 1));
+                    }
+                }
+            }
+        }
+        assert!(symbols.contains_key(&'…'), "found the symbols: {symbols:?}");
+        for (c, at) in symbols {
+            let s = c.to_string();
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, &s)), "{s} (U+{:04X}, {at}) has no glyph", c as u32);
+        }
+    }
 
     #[test]
     fn three_clicks_draw_the_box_on_either_side_of_the_first() {

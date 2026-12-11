@@ -1,11 +1,15 @@
 [package]
 name = "haiviz"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 
 [dependencies]
 macroquad = "0.4"
-egui-macroquad = "0.17"
+# egui 0.38 through src/egui_mq.rs, egui-miniquad and egui-macroquad merged and moved on from egui 0.31 (no release
+# of either supports a newer egui). default_fonts is not a default since 0.32; monochrome_emoji_fonts adds the
+# emoji fonts 0.31 always bundled, so symbols look the same on every OS. bytemuck: the font atlas as bytes.
+egui = { version = "0.38", features = ["bytemuck", "monochrome_emoji_fonts"] }
+bytemuck = "1"
 las = { version = "0.10", features = ["laz-parallel"] }
 #console = "0.16"
 miniquad = "0.4"

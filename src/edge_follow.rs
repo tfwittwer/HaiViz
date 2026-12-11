@@ -939,8 +939,7 @@ impl EdgeFollow {
 /// Leads with what a person decides — what to follow, whether to see the
 /// heatmap — and keeps the numbers behind the presets folded away, each saying
 /// what raising it does.
-pub fn controls(ui: &mut egui_macroquad::egui::Ui, ef: &mut EdgeFollow) {
-    use egui_macroquad::egui;
+pub fn controls(ui: &mut egui::Ui, ef: &mut EdgeFollow) {
     ui.checkbox(&mut ef.enabled, "Edge following (E)")
         .on_hover_text("Between clicks, follow the strongest edge from the last vertex \
                         to the cursor instead of drawing a straight segment");

@@ -225,6 +225,11 @@ Drag the panel's inner edge to resize it. It is docked left so that the view
 cube in the top-right corner stays clear. With the pointer over the panel, the
 mouse wheel scrolls the panel rather than zooming the view.
 
+The switch in the panel's top row (🌙 / ☀) turns the panel dark or light, and
+HaiViz starts in the mode it was left in (kept in `~/.config/haiviz/theme`, on
+Windows `%APPDATA%\haiviz\theme`). The 3D view keeps the **Background** set
+under **Controls** in both.
+
 The 3D and section views render **beside** the panel rather than underneath it,
 so nothing is hidden behind it and **Zoom All** frames into the space you can
 actually see.

@@ -16,7 +16,6 @@
 
 use std::path::{Path, PathBuf};
 
-use egui_macroquad::egui;
 use glam::Vec3;
 use miniquad::*;
 
@@ -310,7 +309,7 @@ impl Layers {
             pending_loads.extend(paths.into_iter().map(|p| p.to_string_lossy().to_string()));
         }
         if let Some(s) = &self.status {
-            ui.colored_label(egui::Color32::LIGHT_RED, s);
+            ui.colored_label(crate::theme::RED, s);
         }
         if self.is_empty() {
             ui.label("A 3D Tiles tileset.json (or its folder), an OBJ mesh or a Gaussian-splat .ply.");
@@ -347,22 +346,22 @@ impl Layers {
                 st.queued,
             ));
             if st.budget_full {
-                ui.colored_label(egui::Color32::YELLOW, "  GPU budget full: loading paused — raise the budget or lower the detail");
+                ui.colored_label(crate::theme::YELLOW, "  GPU budget full: loading paused — raise the budget or lower the detail");
             }
             if st.failed > 0 {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    crate::theme::RED,
                     format!("  {} failed: {}", st.failed, st.first_error.as_deref().unwrap_or("")),
                 );
             }
             if st.warnings > 0 {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    crate::theme::YELLOW,
                     format!("  {} warnings: {}", st.warnings, st.first_warning.as_deref().unwrap_or("")),
                 );
             }
             if t.ecef {
-                ui.colored_label(egui::Color32::YELLOW, "  ECEF: shown in a local east-north-up frame, not aligned with projected clouds");
+                ui.colored_label(crate::theme::YELLOW, "  ECEF: shown in a local east-north-up frame, not aligned with projected clouds");
             }
             if let Some(crs) = &t.esri_crs {
                 ui.label(format!("  placed in {crs} (ESRI_crs)"));
@@ -394,7 +393,7 @@ impl Layers {
                 });
             }
             if let Some(w) = o.warnings.first() {
-                ui.colored_label(egui::Color32::YELLOW, format!("  {} warnings: {w}", o.warnings.len()))
+                ui.colored_label(crate::theme::YELLOW, format!("  {} warnings: {w}", o.warnings.len()))
                     .on_hover_text(o.warnings.join("\n"));
             }
         }
